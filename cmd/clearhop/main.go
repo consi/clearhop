@@ -63,7 +63,7 @@ func (a *app) root() *cobra.Command {
 		Use:   "clearhop",
 		Short: "RF planner for Poland",
 		Long: "Clearhop is an RF planner for Poland. It uses the elevation data of GUGiK for links and coverage from 30 MHz to 100 GHz.\n" +
-			"Written by Marek Wajdzik SP9UP.\n\n" +
+			"Designed by Marek Wajdzik SP9UP.\n\n" +
 			"Get the data for your area with \"clearhop doctor fetch\". Then \"clearhop web\" works offline.",
 		Example: `clearhop doctor fetch county:1404
 clearhop web`,

@@ -560,7 +560,7 @@ export function App() {
         <div>
           <h2 id="about">Clearhop {state()?.program}</h2>
           <p>An RF planner for Poland that uses the elevation data of GUGiK. It calculates links and coverage from 30 MHz to 100 GHz.</p>
-          <p>Written by <b>Marek Wajdzik SP9UP</b></p>
+          <p>Designed by <b>Marek Wajdzik SP9UP</b></p>
           <h3>Data</h3>
           <ul>
             <li>Terrain, surface, land cover (BDOT10k) and boundaries (PRG): GUGiK</li>
