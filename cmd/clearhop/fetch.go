@@ -187,7 +187,7 @@ func (a *app) want(ctx context.Context, cat *gugik.Catalog, cl *gugik.Client, ar
 }
 
 // rate is the usual speed of the GUGiK server with several connections, in bytes per second.
-const rate = 1.2e6
+const rate = 1.0e6
 
 // change locks the data, lets edit change the catalog, shows the work, asks, and does the work.
 func (a *app) change(ctx context.Context, f fetchFlags, edit func(context.Context, *gugik.Catalog, *gugik.Client) (func(*gugik.Sheet) bool, error)) error {
@@ -217,18 +217,18 @@ func (a *app) change(ctx context.Context, f fetchFlags, edit func(context.Contex
 	}
 	jobs := cat.Jobs(force)
 	in := &gugik.Installer{Client: cl, Catalog: cat, Cache: a.cache(f.cache), Jobs: f.jobs, KeepRaw: f.keepRaw}
-	files, bytes, err := in.Missing(jobs)
+	need, err := in.Needs(jobs)
 	if err != nil {
 		return err
 	}
 	p := summarize(jobs)
-	p.Files, p.Bytes = files, bytes
+	p.Files, p.Bytes, p.Disk = need.Files, need.Bytes, need.Disk
 	if a.json {
 		if err := writeJSON(os.Stdout, p); err != nil {
 			return err
 		}
 	} else {
-		a.showPlan(p)
+		a.showPlan(p, in.Cache)
 	}
 	if f.dry {
 		return nil
@@ -287,6 +287,7 @@ type plan struct {
 	Sheets  int            `json:"sheets"`
 	Files   int            `json:"downloads"`
 	Bytes   int64          `json:"download_bytes_estimate"`
+	Disk    int64          `json:"disk_bytes_estimate"` // at the largest moment
 	Surveys map[string]int `json:"sheets_by_survey"`
 }
 
@@ -316,7 +317,7 @@ func summarize(jobs []gugik.TileJob) (p plan) {
 	return
 }
 
-func (a *app) showPlan(p plan) {
+func (a *app) showPlan(p plan, cache string) {
 	if p.Build+p.Extend+p.Cover+p.Delete == 0 {
 		a.ui.bar(segment{"doctor", cWater}, segment{"nothing to do, the data is complete", cGreen})
 		return
@@ -337,10 +338,13 @@ func (a *app) showPlan(p plan) {
 		add(p.Surveys[k], "Sheets: "+k)
 	}
 	if p.Bytes > 0 {
-		rows = append(rows, []string{"Time at 1.2 MB/s", (time.Duration(float64(p.Bytes)/rate) * time.Second).Round(time.Minute).String()})
+		rows = append(rows, []string{fmt.Sprintf("Time at %.1f MB/s", rate/1e6), (time.Duration(float64(p.Bytes)/rate) * time.Second).Round(time.Minute).String()})
+	}
+	if p.Disk > 0 {
+		rows = append(rows, []string{"Free space for the work", size(p.Disk)})
 	}
 	a.ui.table([]string{"Work", "Amount"}, rows, 1)
-	if f := gugik.FreeBytes(a.data); f >= 0 && f < p.Bytes/4+2e9 {
+	if f := gugik.FreeBytes(cache); f >= 0 && f < p.Disk+1e9 {
 		a.ui.println(a.ui.mark(attention) + " only " + size(f) + " of free space")
 	}
 }

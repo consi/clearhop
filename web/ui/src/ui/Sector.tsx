@@ -1,6 +1,6 @@
 import { batch, createEffect, createMemo, createSignal, For, on, Show, untrack } from 'solid-js';
 import { createStore } from 'solid-js/store';
-import { classes, type Antenna, type SectorView } from '../map/coverage.ts';
+import { classes, STEP_ROUND, type Antenna, type SectorView } from '../map/coverage.ts';
 import type { MapView } from '../map/map.ts';
 import type { Point, SectorMarks } from '../map/overlay.ts';
 import { Choice, download, Export, Field } from './Fields.tsx';
@@ -181,7 +181,7 @@ export function createSector(map: () => MapView | undefined, online: () => boole
 
   // ---- more places for the part of the map on the screen
 
-  let still = 0, looking = 0;
+  let still = 0, looking = 0, asking = false; // asking: a detail map is in work
   /** look calculates finer maps when the view does not move any more. */
   function look() {
     clearTimeout(still);
@@ -197,8 +197,13 @@ export function createSector(map: () => MapView | undefined, online: () => boole
     });
     // One place for 2.5 pixels, but not so many that the user waits a long time.
     const want = Math.max(1, 2.5 * m.cam.scale, Math.sqrt(list.reduce((a, { box }) => a + (box[2] - box[0]) * (box[3] - box[1]), 0) / 200000));
-    const todo = list.filter(({ key, box }) => want * 1.42 <= made.get(key)! && !m.coverage.covers(key, box[0], box[1], box[2], box[3], want * 1.42));
-    if (!todo.length) return;
+    const todo = list.filter(({ key, box }) => want * STEP_ROUND <= made.get(key)! && !m.recall(key, box, want));
+    if (!todo.length) {
+      if (asking) m.tell('stop'); // the calculation for the last view is not necessary now
+      asking = false;
+      return;
+    }
+    asking = true;
     const more = 20 * m.cam.scale, task = begin('More detail for this view');
     try {
       for (const [i, { key, q, box }] of todo.entries()) {
@@ -208,6 +213,7 @@ export function createSector(map: () => MapView | undefined, online: () => boole
     } catch (err) {
       if (mine === looking && (err as Error).message !== 'replaced') setError(sentence((err as Error).message));
     } finally {
+      if (mine === looking) asking = false;
       task.end();
     }
   }

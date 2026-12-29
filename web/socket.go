@@ -92,7 +92,7 @@ func (s *Server) socket(w http.ResponseWriter, r *http.Request) {
 	c.SetReadLimit(readLimit)
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	q := &session{s: s, c: c, wake: make(chan struct{}, 1), tiles: make(chan record, 4), other: make(chan message, 4), files: make(chan struct{}, 1), details: lossCache{most: 10 * mostPlaces}, stop: map[string]context.CancelFunc{}}
+	q := &session{s: s, c: c, wake: make(chan struct{}, 1), tiles: make(chan record, 4), other: make(chan message, 4), files: make(chan struct{}, 1), details: lossCache{most: 10 * mostPlaces, views: true}, stop: map[string]context.CancelFunc{}}
 	var wg sync.WaitGroup
 	run := func(f func(context.Context) error) {
 		wg.Add(1)

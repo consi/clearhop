@@ -155,12 +155,18 @@ export class MapView {
   }
   /** detail asks for more places in the window of the coverage map. */
   detail<T>(key: string, query: { window: number[]; step: number }, progress: (done: number) => void): Promise<T> {
-    return this.call<T>('detail', query, { started: (id) => this.renderer.coverage.expect(id, key, 0), progress });
+    return this.call<T>('detail', query, { started: (id) => this.renderer.coverage.expect(id, key, 0, query.step), progress });
   }
   /** window returns the visible part of the map: west, south, east, north. */
   window(): [number, number, number, number] {
     const [w, n] = this.cam.toMap(0, 0), [e, s] = this.cam.toMap(this.cam.width, this.cam.height);
     return [w, s, e, n];
+  }
+  /** recall shows an earlier detail map if it is sufficient for a window. */
+  recall(key: string, [west, south, east, north]: number[], step: number): boolean {
+    const ok = this.renderer.coverage.recall(this.renderer.gl, key, west, south, east, north, step);
+    if (ok) this.redraw();
+    return ok;
   }
   get coverage() {
     return this.renderer.coverage;

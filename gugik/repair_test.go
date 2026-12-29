@@ -306,3 +306,112 @@ func TestCleanTemp(t *testing.T) {
 		}
 	}
 }
+
+// TestLeftovers has two sheets in one tile, and one of them is not on the server at first. The other one must stay in its small
+// form, and without its downloads.
+func TestLeftovers(t *testing.T) {
+	var list []testSheet
+	var there atomic.Bool
+	var good atomic.Int32 // requests for the good sheet
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var i, surface int
+		fmt.Sscanf(filepath.Base(r.URL.Path), "%d_%d", &i, &surface)
+		if i == 0 && surface == 1 && !there.Load() {
+			http.NotFound(w, r)
+			return
+		}
+		if i == 1 {
+			good.Add(1)
+		}
+		w.Write(list[i].file(surface == 1, true))
+	}))
+	defer srv.Close()
+	m, l := tileSheets(srv.URL, 2)
+	b := l[0].b
+	b.MinE, b.MaxE = b.MinE+128, b.MaxE+128
+	l[1].b, m["1"][0].Bounds = b, b
+	list = l
+	dir := t.TempDir()
+	cat, _ := OpenCatalog(dir)
+	cat.Want("k", "K", m, nil, false)
+	in := &Installer{Client: &Client{HTTP: srv.Client()}, Catalog: cat, Cache: filepath.Join(dir, "cache")}
+	files := func(pattern string) int {
+		l, _ := filepath.Glob(filepath.Join(in.Cache, pattern))
+		return len(l)
+	}
+	if err := in.Run(t.Context(), cat.Jobs(nil)); !errors.Is(err, ErrMissing) {
+		t.Fatal(err)
+	}
+	if files("*.*") != 0 || files("work/*.sheet") != 1 {
+		t.Error("in the cache:", files("*.*"), "downloads,", files("work/*.sheet"), "sheets")
+	}
+	if n, err := in.Needs(cat.Jobs(nil)); err != nil || n.Files != 2 {
+		t.Error(n, err)
+	}
+	there.Store(true)
+	if err := in.Run(t.Context(), cat.Jobs(nil)); err != nil || len(cat.Tiles) != 1 || good.Load() != 2 {
+		t.Error(err, len(cat.Tiles), good.Load())
+	}
+	if files("*.*") != 0 || files("work/*") != 0 {
+		t.Error("files are left after the installation")
+	}
+}
+
+// TestAhead makes sure that the downloads wait for the builder.
+func TestAhead(t *testing.T) {
+	old := maxAhead
+	maxAhead = 1
+	defer func() { maxAhead = old }()
+	var list []testSheet
+	var done, most atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var i, surface int
+		fmt.Sscanf(filepath.Base(r.URL.Path), "%d_%d", &i, &surface)
+		if d := int32(i) - done.Load(); d > most.Load() {
+			most.Store(d)
+		}
+		w.Write(list[i].file(surface == 1, true))
+	}))
+	defer srv.Close()
+	m, l := tileSheets(srv.URL, 6)
+	list = l
+	dir := t.TempDir()
+	cat, _ := OpenCatalog(dir)
+	cat.Want("k", "K", m, nil, false)
+	in := &Installer{Client: &Client{HTTP: srv.Client()}, Catalog: cat, Cache: filepath.Join(dir, "cache"), Observe: func(e Event) {
+		if e.Kind == TileDone {
+			done.Add(1)
+		}
+	}}
+	if err := in.Run(t.Context(), cat.Jobs(nil)); err != nil || len(cat.Tiles) != 6 {
+		t.Fatal(err, len(cat.Tiles))
+	}
+	if most.Load() > 1 {
+		t.Error("a download was", most.Load(), "tiles ahead")
+	}
+}
+
+func TestNeeds(t *testing.T) {
+	m, _ := tileSheets("http://x", 6)
+	dir := t.TempDir()
+	cat, _ := OpenCatalog(dir)
+	cat.Want("k", "K", m, nil, false)
+	in := &Installer{Client: &Client{}, Catalog: cat, Cache: filepath.Join(dir, "cache")}
+	jobs := cat.Jobs(nil)
+	old := maxAhead
+	defer func() { maxAhead = old }()
+	pair := 2 * Raster{"x.zip", 100, 10}.estimate()
+	for _, x := range []struct {
+		ahead, disk int64
+		keep        bool
+	}{
+		{0, pair + 5*tileBytes, false},  // one tile and the finished ones
+		{1e12, 6 * pair, false},         // everything is there at the start
+		{0, 6*pair + 6*tileBytes, true}, // the downloads stay, so the end is the largest moment
+	} {
+		maxAhead, in.KeepRaw = x.ahead, x.keep
+		if n, err := in.Needs(jobs); err != nil || n.Files != 12 || n.Bytes != 6*pair || n.Disk != x.disk {
+			t.Errorf("%+v: %+v %v", x, n, err)
+		}
+	}
+}

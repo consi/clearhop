@@ -104,7 +104,7 @@ void main() {
 }`;
 
 // All sectors go into one picture first, where the largest margin stays. Then this gives it the colours.
-const full = `#version 300 es
+const screen = `#version 300 es
 void main() {
   gl_Position = vec4(vec2(gl_VertexID & 1, gl_VertexID >> 1) * 2.0 - 1.0, 0.0, 1.0);
 }`;
@@ -122,18 +122,30 @@ void main() {
   color = mix(o, vec4(u_class[1], 1.0), t.g * 0.8);
 }`;
 
+/** Detail is a map of a part of the circle. */
+interface Detail extends Layer {
+  /** the step that the browser asked for; the server can select a larger one */
+  asked: number;
+  /** a larger number is a later use */
+  used: number;
+}
+const full = (l: Layer) => l.rows >= l.height;
+/** The places of all finished detail maps. Each one needs 2 bytes in the memory and 2 bytes in the graphics processor. */
+const MOST_PLACES = 6e6;
+/** The step of a map can be larger than the useful one by this factor, as in web/cover.go. */
+export const STEP_ROUND = 1.42;
+
 /** Grid has the maps of the path loss around one site. */
 class Grid {
   layers: (Layer | undefined)[] = [];
-  // more places in a part of the map; the older one stays until the new one is complete
-  detail?: Layer;
-  older?: Layer;
+  /** maps with more places in a part of the circle, the last used one first. Only the first one can be incomplete. */
+  details: Detail[] = [];
   private detailId = 0;
   private id = 0;
   radius = 0;
 
-  add(gl: WebGL2RenderingContext, p: Patch, radius: number) {
-    if (p.pass === 3) return this.addDetail(gl, p);
+  add(gl: WebGL2RenderingContext, p: Patch, radius: number, asked: number) {
+    if (p.pass === 3) return this.addDetail(gl, p, asked);
     if (p.id !== this.id) {
       this.clear(gl);
       this.id = p.id;
@@ -141,34 +153,42 @@ class Grid {
     }
     put((this.layers[p.pass] ??= layer(p)), p);
   }
-  private addDetail(gl: WebGL2RenderingContext, p: Patch) {
-    if (p.id !== this.detailId) {
-      if (this.detail && this.detail.rows >= this.detail.height) {
-        this.release(gl, this.older);
-        this.older = this.detail;
-      } else this.release(gl, this.detail);
-      this.detail = layer(p);
+  private addDetail(gl: WebGL2RenderingContext, p: Patch, asked: number) {
+    if (p.id < this.detailId) return; // late rows of a calculation that stopped
+    if (p.id > this.detailId) {
+      this.dropPart(gl);
+      this.details.unshift({ ...layer(p), asked, used: 0 });
       this.detailId = p.id;
     }
-    put(this.detail!, p);
-    if (this.detail!.rows >= this.detail!.height) {
-      this.release(gl, this.older);
-      this.older = undefined;
-    }
+    const l = this.details[0];
+    if (l && !full(l)) put(l, p);
+  }
+  /** dropPart removes an incomplete detail map. */
+  private dropPart(gl: WebGL2RenderingContext) {
+    if (this.details[0] && !full(this.details[0])) this.release(gl, this.details.shift());
+  }
+  /** use puts a finished detail map first, so it is on the screen. */
+  use(gl: WebGL2RenderingContext, l: Detail) {
+    if (l === this.details[0]) return;
+    this.dropPart(gl);
+    this.details = [l, ...this.details.filter((x) => x !== l)];
+  }
+  drop(gl: WebGL2RenderingContext, l: Detail) {
+    this.release(gl, l);
+    this.details = this.details.filter((x) => x !== l);
   }
   private release(gl: WebGL2RenderingContext, l?: Layer) {
     if (l?.texture) gl.deleteTexture(l.texture);
   }
   clear(gl: WebGL2RenderingContext) {
-    for (const l of [...this.layers, this.detail, this.older]) this.release(gl, l);
+    for (const l of [...this.layers, ...this.details]) this.release(gl, l);
     this.layers = [];
-    this.detail = this.older = undefined;
-    this.detailId = 0;
+    this.details = [];
     this.id = 0;
   }
   /** lost forgets the textures after the graphics processor lost them. */
   lost() {
-    for (const l of [...this.layers, this.detail, this.older]) {
+    for (const l of [...this.layers, ...this.details]) {
       if (l) {
         l.texture = undefined;
         l.dirty = [0, l.height];
@@ -177,7 +197,7 @@ class Grid {
   }
   /** complete returns the finest map that has all rows. */
   complete() {
-    return this.layers.findLast((x) => x && x.rows >= x.height);
+    return this.layers.findLast((x) => x && full(x));
   }
 }
 
@@ -185,13 +205,14 @@ class Grid {
 export class Coverage {
   private grids = new Map<string, Grid>();
   private shown = new Map<string, string>(); // for each sector the grid on the screen; it stays until a new one has its first rows
-  private calls = new Map<number, { key: string; radius: number }>(); // the calculations whose rows are welcome
+  private calls = new Map<number, { key: string; radius: number; asked: number }>(); // the calculations whose rows are welcome
   private program?: WebGLProgram;
   private painter?: WebGLProgram;
   private at: Record<string, WebGLUniformLocation | null> = {};
   private paintAt: Record<string, WebGLUniformLocation | null> = {};
   private cuts = new Map<Antenna, WebGLTexture>();
   private target?: { texture: WebGLTexture; frame: WebGLFramebuffer; width: number; height: number };
+  private clock = 0;
   /** the noise of the last map */
   noise = 0;
   private noises = new Map<string, number>();
@@ -201,16 +222,38 @@ export class Coverage {
   }
 
   /** expect names a calculation whose rows are welcome. The old map stays until the first of them arrives. */
-  expect(id: number, key: string, radius: number) {
+  expect(id: number, key: string, radius: number, asked = 0) {
     if (this.calls.size > 50) this.calls.delete(this.calls.keys().next().value!);
-    this.calls.set(id, { key, radius });
+    this.calls.set(id, { key, radius, asked });
   }
 
-  /** covers reports whether the detail map has all places of a window with this step or a smaller one. */
-  covers(key: string, west: number, south: number, east: number, north: number, step: number): boolean {
-    const l = this.grids.get(key)?.detail;
-    if (!l || l.rows < l.height || l.step > step) return false;
-    return l.west <= west + l.step && l.north >= north - l.step && l.west + l.width * l.step >= east && l.north - l.height * l.step <= south;
+  /**
+   * recall looks for a finished detail map that has all places of a window with a step that is fine enough for the useful one, and shows it. So a
+   * zoom or a movement back to an earlier view needs no calculation.
+   */
+  recall(gl: WebGL2RenderingContext, key: string, west: number, south: number, east: number, north: number, step: number): boolean {
+    const g = this.grids.get(key);
+    // The server limits the number of places, so its step can be larger than the step of the question. To ask again does not help.
+    const l = g?.details.find((l) => full(l) && Math.min(l.step / STEP_ROUND, l.asked) <= step * 1.001 &&
+      l.west <= west + l.step && l.north >= north - l.step && l.west + l.width * l.step >= east && l.north - l.height * l.step <= south);
+    if (!l) return false;
+    g!.use(gl, l);
+    l.used = ++this.clock;
+    return true;
+  }
+  /** trim removes the detail maps that were not in use for the longest time. The first one of each site stays. */
+  private trim(gl: WebGL2RenderingContext, g: Grid) {
+    const first = g.details[0];
+    if (!first || !full(first) || first.used) return;
+    first.used = ++this.clock;
+    const all = [...this.grids.values()].flatMap((g) => g.details.map((l, i) => ({ g, l, i })));
+    let places = all.reduce((a, { l }) => a + l.width * l.height, 0);
+    for (const { g, l, i } of all.sort((a, b) => a.l.used - b.l.used)) {
+      if (places <= MOST_PLACES) break;
+      if (!i) continue;
+      g.drop(gl, l);
+      places -= l.width * l.height;
+    }
   }
 
   add(gl: WebGL2RenderingContext, p: Patch): boolean {
@@ -221,7 +264,8 @@ export class Coverage {
       if (p.pass === 3) return false;
       this.grids.set(c.key, (g = new Grid()));
     }
-    g.add(gl, p, c.radius);
+    g.add(gl, p, c.radius, c.asked);
+    if (p.pass === 3) this.trim(gl, g);
     if (p.pass !== 3) this.noises.set(c.key, (this.noise = p.noise));
     return true;
   }
@@ -271,7 +315,7 @@ export class Coverage {
     if (!this.program) {
       this.program = this.build(gl, vertex, fragment, this.at);
       ['u_detail', 'u_older', 'u_fine', 'u_middle', 'u_coarse', 'u_cuts'].forEach((name, i) => gl.uniform1i(this.at[name], i));
-      this.painter = this.build(gl, full, paint, this.paintAt);
+      this.painter = this.build(gl, screen, paint, this.paintAt);
       gl.uniform1i(this.paintAt.u_margin, 0);
       gl.uniform3fv(this.paintAt.u_class, classes.flatMap((c) => [1, 3, 5].map((i) => parseInt(c.color.slice(i, i + 2), 16) / 255)));
     }
@@ -306,7 +350,9 @@ export class Coverage {
         gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 360, 2, gl.RED_INTEGER, gl.UNSIGNED_BYTE, b);
         this.cuts.set(s.antenna, cuts);
       } else gl.bindTexture(gl.TEXTURE_2D, cuts);
-      [g.detail, g.older, g.layers[2], g.layers[1], g.layers[0]].forEach((l, i) => {
+      // The next detail map is only visible until the first one is complete.
+      const [detail, older] = g.details;
+      [detail, detail && !full(detail) ? older : undefined, g.layers[2], g.layers[1], g.layers[0]].forEach((l, i) => {
         gl.activeTexture(gl.TEXTURE0 + i);
         if (l) {
           if (!l.texture) l.texture = this.texture(gl, gl.RG8UI, l.width, l.height);

@@ -55,7 +55,7 @@ clearhop doctor fetch county:1404
 
 An area is a `voivodeship:`, `county:` or `municipality:`, a circle such as `52.43,19.46+15km` or `JO92RK+15km`, or `poland`. You can stop at any time, and the same command continues. The first `fetch` also gets the climate maps from the ITU.
 
-GUGiK sends only 1 to 2 MB/s, so start with one county. After the conversion, 1 km² needs approximately 40 KB (all of Poland: 13 GB).
+GUGiK sends only approximately 1 MB/s, so start with one county. After the conversion, 1 km² needs approximately 40 KB (all of Poland: 13 GB).
 
 ## Share the data with friends
 

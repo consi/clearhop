@@ -124,7 +124,8 @@ func (s *Server) lossKey(q coverQuery) lossKey {
 // lossCache keeps the last grids for some minutes, so a second file or a movement of the map needs no new calculation.
 type lossCache struct {
 	sync.Mutex
-	most  int // places in all grids; the newest grid always stays
+	most  int  // places in all grids; the newest grid always stays
+	views bool // keep more than one grid for each key, for different parts and steps
 	grids []cachedGrid
 }
 
@@ -144,12 +145,38 @@ func (c *lossCache) get(k lossKey) *lossGrid {
 	return nil
 }
 
+// known gives the values of all grids of a key to the calculation of another grid.
+func (c *lossCache) known(k lossKey, step float64, samples int) func(east, north int) (float32, float32, bool) {
+	c.Lock()
+	defer c.Unlock()
+	var l []func(int, int) (float32, float32, bool)
+	for _, x := range c.grids {
+		if x.key != k {
+			continue
+		}
+		if f := x.grid.known(step, samples); f != nil {
+			l = append(l, f)
+		}
+	}
+	if len(l) == 0 {
+		return nil
+	}
+	return func(e, n int) (float32, float32, bool) {
+		for _, f := range l {
+			if v, angle, ok := f(e, n); ok {
+				return v, angle, true
+			}
+		}
+		return 0, 0, false
+	}
+}
+
 func (c *lossCache) put(k lossKey, g *lossGrid) {
 	c.Lock()
 	defer c.Unlock()
 	l, n := []cachedGrid{{k, g}}, len(g.received)
 	for _, x := range c.grids {
-		if n += len(x.grid.received); x.key == k {
+		if n += len(x.grid.received); x.key == k && !c.views {
 			n -= len(x.grid.received)
 		} else if n <= c.most {
 			l = append(l, x)
@@ -251,7 +278,7 @@ type detailQuery struct {
 const (
 	passDetail = 3
 	mostPlaces = 300e3 // in a detail map
-	stepRound  = 1.42  // also in ui/Sector.tsx
+	stepRound  = 1.42  // also in ui/src/map/coverage.ts
 	mostExport = 36e6  // in a file
 	mostRows   = 5e6   // in a CSV file
 )
@@ -288,9 +315,9 @@ func (q *session) runDetail(ctx context.Context, r request) (step float64, err e
 		return 0, err
 	}
 	defer done()
-	// A movement of the map calculates only the new places.
+	// A movement of the map or a zoom calculates only the new places.
 	key := q.s.lossKey(p.coverQuery)
-	area.Known = q.details.get(key).known(area.Step, area.Samples)
+	area.Known = q.details.known(key, area.Step, area.Samples)
 	g := &lossGrid{step: area.Step, samples: area.Samples}
 	err = q.sendCover(ctx, uint32(r.ID), passDetail, tx, radio, area, g, func(v float64) { q.progress(r.ID, v) })
 	if len(g.received) > 0 { // also a part of the map is useful for the next one

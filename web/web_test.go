@@ -698,3 +698,31 @@ func TestSameNumber(t *testing.T) {
 		}
 	}
 }
+
+// TestViews makes sure that a zoom back to an earlier part finds the values of that part.
+func TestViews(t *testing.T) {
+	grid := func(step float64, east int) *lossGrid {
+		return &lossGrid{w: 10, h: 10, east: east, north: 9, step: step, samples: fineSamples, received: make([]float32, 100), angle: make([]float32, 100)}
+	}
+	c, k := lossCache{most: 250, views: true}, lossKey{version: "a"}
+	c.put(k, grid(10, 0))
+	c.put(k, grid(2.5, 100))
+	has := func(step float64, east int) bool {
+		f := c.known(k, step, fineSamples)
+		if f == nil {
+			return false
+		}
+		_, _, ok := f(east, 5)
+		return ok
+	}
+	if !has(10, 5) || !has(2.5, 105) || has(10, 50) {
+		t.Error("the values of the two parts are not there")
+	}
+	if c.known(k, 10, usualSamples) != nil || c.known(lossKey{version: "b"}, 10, fineSamples) != nil {
+		t.Error("values of another calculation")
+	}
+	c.put(k, grid(2.5, 200)) // over the limit
+	if has(10, 5) || !has(2.5, 105) || !has(2.5, 205) {
+		t.Error("the oldest grid must go")
+	}
+}

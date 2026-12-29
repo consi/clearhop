@@ -96,32 +96,112 @@ func (in *Installer) work(s *Sheet) string {
 	return filepath.Join(in.Cache, "work", fmt.Sprintf("%08x.sheet", crc32.ChecksumIEEE([]byte(s.Key()+s.Terrain.URL+s.Surface.URL))))
 }
 
-// Missing returns the number of files that the jobs still have to download, and an estimate of their size. The index does
-// not contain sizes, so the estimate uses typical values.
-func (in *Installer) Missing(jobs []TileJob) (files int, bytes int64, err error) {
-	seen := map[string]bool{}
-	add := func(url, file string, size int64) {
-		if _, err := os.Stat(file); err != nil && !seen[url] {
-			files++
-			bytes += size
-		}
-		seen[url] = true
+// maxAhead limits the files that wait on the disk for later tiles, in bytes. Without a limit, a fast connection fills the disk if
+// the builder is slow. The files of the tile in work do not count, so the builder always gets them.
+var maxAhead int64 = 8e9
+
+// tileBytes is a usual size of a tile with its overviews.
+const tileBytes = 5e6
+
+// workBytes is the size of the work file of a sheet, see convertSheet.
+func workBytes(s *Sheet) int64 {
+	return int64(8 * (s.Bounds.MaxE - s.Bounds.MinE) * (s.Bounds.MaxN - s.Bounds.MinN))
+}
+
+// Needs is the work of some jobs, in numbers. The index does not contain sizes, so the sizes are estimates from typical values.
+type Needs struct {
+	Files int   // files to download
+	Bytes int64 // their size
+	Disk  int64 // the free space that the work needs at its largest moment
+}
+
+// Needs examines which files the jobs still have to download.
+func (in *Installer) Needs(jobs []TileJob) (o Needs, err error) {
+	there := func(file string) bool { _, err := os.Stat(file); return err == nil }
+	type use struct {
+		last      int // the last job with this file
+		raw, work int64
 	}
-	for _, j := range jobs {
-		for _, s := range j.Need {
-			for _, r := range []Raster{s.Terrain, s.Surface} {
-				add(r.URL, in.file(r), r.estimate())
+	uses := map[string]*use{}
+	keys := make([][]string, len(jobs))
+	seen := map[string]bool{}
+	add := func(i int, key string, work int64, list ...download) {
+		keys[i] = append(keys[i], key)
+		if u := uses[key]; u != nil {
+			u.last = i
+			return
+		}
+		u := &use{last: i, work: work}
+		for _, d := range list {
+			if !there(d.file) && !seen[d.url] {
+				o.Files++
+				u.raw += d.size
 			}
+			seen[d.url] = true
+		}
+		o.Bytes += u.raw
+		uses[key] = u
+	}
+	for i, j := range jobs {
+		for _, s := range j.Need {
+			if there(in.work(s)) {
+				continue
+			}
+			add(i, s.Key(), workBytes(s), in.rasters(s)...)
 		}
 		l, err := in.extra(j)
 		if err != nil {
-			return 0, 0, err
+			return o, err
 		}
 		for _, d := range l {
-			add(d.url, d.file, d.size)
+			add(i, d.file, 0, d)
 		}
 	}
-	return files, bytes, nil
+	// held is on the disk before a job, and later is not downloaded before it.
+	held, later := int64(0), o.Bytes
+	first := map[string]bool{}
+	for i, j := range jobs {
+		now := held
+		for _, k := range keys[i] {
+			if u := uses[k]; !first[k] {
+				later -= u.raw
+				if in.KeepRaw {
+					now += u.raw + u.work
+				} else {
+					now += max(u.raw, u.work)
+				}
+			}
+		}
+		o.Disk = max(o.Disk, now+min(later, maxAhead))
+		for _, k := range keys[i] {
+			u := uses[k]
+			after := u.work
+			if after == 0 || in.KeepRaw {
+				after += u.raw
+			}
+			if !first[k] {
+				first[k] = true
+				held += after
+			}
+			if u.last == i {
+				if in.KeepRaw {
+					held -= u.work
+				} else {
+					held -= after
+				}
+			}
+		}
+		if !j.Delete {
+			held += tileBytes
+		}
+	}
+	o.Disk = max(o.Disk, held)
+	return o, nil
+}
+
+// rasters returns the two downloads of a sheet.
+func (in *Installer) rasters(s *Sheet) []download {
+	return []download{{url: s.Terrain.URL, file: in.file(s.Terrain), size: s.Terrain.estimate()}, {url: s.Surface.URL, file: in.file(s.Surface), size: s.Surface.estimate()}}
 }
 
 func (r Raster) estimate() int64 {
@@ -165,11 +245,15 @@ func (in *Installer) Run(ctx context.Context, jobs []TileJob) error {
 		err  error
 	}
 	files := map[string]*fetch{}
-	var order []download
-	add := func(d download) {
+	type item struct {
+		download
+		tile int // the first job that needs it
+	}
+	var order []item
+	add := func(i int, d download) {
 		if files[d.url] == nil {
 			files[d.url] = &fetch{done: make(chan struct{})}
-			order = append(order, d)
+			order = append(order, item{d, i})
 		}
 	}
 	for i, j := range jobs {
@@ -177,12 +261,12 @@ func (in *Installer) Run(ctx context.Context, jobs []TileJob) error {
 			if _, err := os.Stat(in.work(s)); err == nil {
 				continue
 			}
-			for _, r := range []Raster{s.Terrain, s.Surface} {
-				add(download{url: r.URL, file: in.file(r)})
+			for _, d := range in.rasters(s) {
+				add(i, d)
 			}
 		}
 		for _, d := range others[i] {
-			add(d)
+			add(i, d)
 		}
 	}
 	n := in.Jobs
@@ -204,13 +288,45 @@ func (in *Installer) Run(ctx context.Context, jobs []TileJob) error {
 			}
 		}()
 	}
+	now := make(chan int) // the job that the builder starts
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		defer close(ch)
+		cur, ahead := 0, int64(0)
+		sent := make([]int64, len(jobs)) // bytes for each job that the builder did not start
+		start := func(i int) {
+			for ; cur < i; cur++ {
+				ahead -= sent[cur+1]
+			}
+		}
 		for _, r := range order {
+			for r.tile > cur && ahead > 0 && ahead+r.size > maxAhead {
+				select {
+				case i := <-now:
+					start(i)
+				case <-ctx.Done():
+					return
+				}
+			}
+			for wait := true; wait; {
+				select {
+				case i := <-now:
+					start(i)
+				case ch <- r.download:
+					wait = false
+				case <-ctx.Done():
+					return
+				}
+			}
+			if r.tile > cur {
+				sent[r.tile] += r.size
+				ahead += r.size
+			}
+		}
+		for {
 			select {
-			case ch <- r:
+			case <-now:
 			case <-ctx.Done():
 				return
 			}
@@ -245,9 +361,35 @@ func (in *Installer) Run(ctx context.Context, jobs []TileJob) error {
 		in.event(Event{Kind: TileDone, Name: j.ID.String(), Bytes: int64(size)})
 		return nil
 	}
+	// release deletes the files that no later job needs. After a failure, the converted sheets stay for the next run, because
+	// they are smaller than the downloads.
+	release := func(i int, j TileJob, built bool) {
+		for _, d := range others[i] {
+			if left[d.file]--; left[d.file] == 0 && !in.KeepRaw {
+				wait(d.url) // after a failure, the download can still be in work
+				os.Remove(d.file)
+			}
+		}
+		for _, s := range j.Need {
+			if left[s.Key()]--; left[s.Key()] > 0 {
+				continue
+			}
+			if built {
+				os.Remove(in.work(s))
+			}
+			if !in.KeepRaw {
+				in.dropRaw(s)
+			}
+		}
+	}
 	var failed failures
 	inRow := 0
 	for i, j := range jobs {
+		select {
+		case now <- i:
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		}
 		if j.Delete {
 			if err := os.Remove(j.ID.Path(in.Catalog.dir)); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
@@ -274,23 +416,11 @@ func (in *Installer) Run(ctx context.Context, jobs []TileJob) error {
 			if inRow == maxFailures {
 				return fmt.Errorf("the downloads do not work: %w", failed.err())
 			}
+			release(i, j, false)
 			continue
 		}
 		inRow = 0
-		for _, d := range others[i] {
-			if left[d.file]--; left[d.file] == 0 && !in.KeepRaw {
-				os.Remove(d.file)
-			}
-		}
-		for _, s := range j.Need {
-			if left[s.Key()]--; left[s.Key()] == 0 {
-				os.Remove(in.work(s))
-				if !in.KeepRaw {
-					os.Remove(in.file(s.Terrain))
-					os.Remove(in.file(s.Surface))
-				}
-			}
-		}
+		release(i, j, true)
 	}
 	return failed.err()
 }
@@ -337,35 +467,63 @@ func badFile(path string, err error) error {
 	return &downloadError{true, fmt.Errorf("%w; the damaged file was deleted, and the next run downloads it again", err)}
 }
 
+// dropRaw deletes the downloads of a sheet.
+func (in *Installer) dropRaw(s *Sheet) {
+	os.Remove(in.file(s.Terrain))
+	os.Remove(in.file(s.Surface))
+}
+
+// convert makes the work files of some sheets and deletes the downloads of each finished sheet. If a file is not available or
+// damaged, it converts the other sheets and then returns the error, so the next run needs only the missing files.
 func (in *Installer) convert(ctx context.Context, need []*Sheet, wait func(url string) error) error {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	sem := make(chan struct{}, max(1, min(4, runtime.GOMAXPROCS(0)/2)))
+	bad := make([]error, len(need))
 	var wg sync.WaitGroup
-	for _, s := range need {
+	for i, s := range need {
 		if _, err := os.Stat(in.work(s)); err == nil {
 			continue
 		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := errors.Join(wait(s.Terrain.URL), wait(s.Surface.URL)); err != nil {
-				cancel(err)
-				return
+			err := errors.Join(wait(s.Terrain.URL), wait(s.Surface.URL))
+			if err == nil {
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					return
+				}
+				if ctx.Err() != nil {
+					return
+				}
+				err = convertSheet(s, in.file(s.Terrain), in.file(s.Surface), in.work(s))
 			}
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				return
-			}
-			if err := convertSheet(s, in.file(s.Terrain), in.file(s.Surface), in.work(s)); err != nil {
+			switch {
+			case err == nil:
+				if !in.KeepRaw {
+					in.dropRaw(s)
+				}
+			case downloadFailed(err):
+				bad[i] = err
+			default:
 				cancel(err)
 			}
 		}()
 	}
 	wg.Wait()
-	return context.Cause(ctx)
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	var first error
+	for _, err := range bad { // a problem of the connection is more important than one of a file, see maxFailures
+		if err != nil && (first == nil || fileFailed(first) && !fileFailed(err)) {
+			first = err
+		}
+	}
+	return first
 }
 
 // build makes a tile, checks it against the source data and puts it in place.
@@ -541,6 +699,9 @@ func (in *Installer) attempt(ctx context.Context, url, dst string) error {
 		os.Remove(part) // the partial file is not correct; the next attempt starts from zero
 		return fmt.Errorf("cannot continue %s", part)
 	default:
+		if have == 0 {
+			os.Remove(part)
+		}
 		return &statusError{res.StatusCode, url}
 	}
 	buf := make([]byte, 256<<10)
