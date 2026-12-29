@@ -10,7 +10,8 @@ import { Frame } from './Frame.tsx';
 import { Profile } from './Profile.tsx';
 import { createSector, SectorPanel } from './Sector.tsx';
 import { download } from './Fields.tsx';
-import { recall, remember } from './store.ts';
+import { locate, Position } from './Position.tsx';
+import { recall, remember, sentence } from './store.ts';
 import { left, tasks } from './tasks.ts';
 import { climates, prepareClimate, valueAt, type Climate, type ClimateId } from '../map/climate.ts';
 import { query, usual, verdict, type Radio, type Result } from './link.ts';
@@ -134,6 +135,18 @@ export function App() {
     });
   }
 
+  /** place sets one end of the link, from the map or from a text. */
+  function place(end: 'a' | 'b', at: Point) {
+    batch(() => {
+      if (tool() === 'b' && end === 'a') setA(at);
+      else {
+        (end === 'a' ? setA : setB)(at);
+        // Without A, a position for B waits for it.
+        setTool(end === 'a' ? (tool() === 'a' && !b() ? 'b' : 'done') : a() ? 'done' : 'a');
+      }
+    });
+  }
+
   // ---- the address keeps the view and the link
 
   let addressTimer = 0;
@@ -205,21 +218,20 @@ export function App() {
           pointer = at;
           ask();
           if (sector.open()) sector.click(at);
-          else if (tool() === 'a') batch(() => {
-            setA(at);
-            setTool('b');
-          });
-          else if (tool() === 'b') batch(() => {
-            setB(at);
-            setTool('done');
-          });
+          else if (tool() === 'a') place('a', at);
+          else if (tool() === 'b') place('b', at);
         },
         drag(id, at, done) {
-          if (sector.open()) sector.drag(id, at, done);
+          if (id === 'pin') setPin(at);
+          else if (sector.open()) sector.drag(id, at, done);
           else (id === 'a' ? setA : setB)(at);
         },
         pick(id) {
-          if (sector.open()) sector.pick(id);
+          if (id === 'pin') { // the exact position for a site
+            const at = pin()!;
+            if (sector.aiming()) sector.click(at);
+            else if (tool() === 'a' || tool() === 'b') place(tool() as 'a' | 'b', at);
+          } else if (sector.open()) sector.pick(id);
         },
         cover: () => sector.rows(),
         view() {
@@ -332,12 +344,18 @@ export function App() {
   // ---- search
 
   const [text, setText] = createSignal('');
+  const [pin, setPin] = createSignal<Point>(); // a position from the search
+  createEffect(() => {
+    const at = pin();
+    map?.pin(at);
+  });
   const [active, setActive] = createSignal(0);
   const [open, setOpen] = createSignal(false);
   const found = createMemo((): Place[] => {
     const t = plain(text().trim());
     if (t.length < 2 || !map) return [];
-    if (/^\d+(\.\d+)?\s*,\s*\d+(\.\d+)?$/.test(t)) return [{ name: t, kind: 'city', code: '', size: 1500, e: 0, n: 0 }];
+    // No name has two digits. The server knows the formats of positions.
+    if ((t.match(/\d/g)?.length ?? 0) > 1) return [{ name: text().trim(), kind: 'city', code: '', size: 1500, e: 0, n: 0 }];
     const order = ['city', 'village', 'district', 'county', 'voivodeship'];
     return map.places.map((p) => ({ p, k: plain(p.name) })).filter(({ k }) => k.includes(t))
       .sort((x, y) => Number(y.k === t) - Number(x.k === t) || Number(y.k.startsWith(t)) - Number(x.k.startsWith(t)) || order.indexOf(x.p.kind) - order.indexOf(y.p.kind) || y.p.size - x.p.size)
@@ -347,8 +365,9 @@ export function App() {
     if (!p || !map) return;
     if (!p.code) { // a position: the server knows the coordinate systems
       try {
-        const [e, n] = await map.call<Point>('locate', { text: p.name });
+        const [e, n] = await locate(map, p.name);
         p = { ...p, e, n };
+        setPin([e, n]);
         setProblem('');
       } catch (e) {
         setProblem(sentence((e as Error).message));
@@ -384,7 +403,7 @@ export function App() {
           {grip}
           <svg viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5" /><path d="m10.5 10.5 3.5 3.5" /></svg>
           <input
-            ref={searchBox} type="text" placeholder="Find a place" aria-label="Find a place, or latitude and longitude" role="combobox" aria-expanded={open() && found().length > 0} aria-controls="found" autocomplete="off" spellcheck={false}
+            ref={searchBox} type="text" placeholder="Find a place or a position" aria-label="Find a place or a position" title="A name, degrees, EPSG:2180, PL-2000, UTM, a locator, or an address from Google Maps or OpenStreetMap" role="combobox" aria-expanded={open() && found().length > 0} aria-controls="found" autocomplete="off" spellcheck={false}
             value={text()}
             onInput={(e) => batch(() => {
               setText(e.currentTarget.value);
@@ -420,6 +439,17 @@ export function App() {
             </ul>
           </Show>
         </div>
+        <Show when={pin()}>
+          {(at) => (
+            <div class="pin">
+              <Position bare label="Found position" map={map} at={at()} onChange={(v) => {
+                setPin(v);
+                map?.show(v);
+              }} />
+              <button type="button" class="icon" aria-label="Remove the mark" title="Remove the mark" onClick={() => setPin(undefined)}><svg viewBox="0 0 16 16"><path d="m5 5 6 6m0-6-6 6" /></svg></button>
+            </div>
+          )}
+        </Show>
         <Show when={menu()}>
           <div class="settings">
             <h2 id="themes">Theme</h2>
@@ -480,6 +510,10 @@ export function App() {
       </Show>
       <Show when={tool() !== 'none'}>
         <Calculator radio={radio} setRadio={setRadio} step={tool() as 'a' | 'b' | 'done'} result={result()} error={error()} busy={busy()} onAgain={startLink} onClose={closeLink}
+          map={map} a={a()} b={tool() === 'b' ? undefined : b()} onPlace={(end, at) => {
+            place(end, at);
+            map?.show(at);
+          }}
           onExport={(format) => download(map!, 'Export of the link', { format, link: query(a()!, b()!, { ...radio }) } as { format: string })}
           onSwap={() => batch(() => {
             const [p, q, x, y] = [a(), b(), { ...radio.a }, { ...radio.b }];
@@ -575,4 +609,3 @@ function Swatch(p: { theme: (typeof themes)[number] }) {
   );
 }
 
-const sentence = (s: string) => s.charAt(0).toUpperCase() + s.slice(1) + (/[.!?]$/.test(s) ? '' : '.');

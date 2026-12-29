@@ -39,7 +39,8 @@ The browser sends `{"id", "method", "params"}`. The server answers `{"id", "resu
 | Method | Parameters | Result |
 |---|---|---|
 | `point` | `at` [E, N] | Height, object, error, survey and names |
-| `locate` | `text` | [E, N] of "latitude,longitude" or "E,N" |
+| `locate` | `text` in a form of `area.PointHelp` | [E, N] |
+| `forms` | `at` [E, N] | The position as text in each format: `id`, `name` and `text` |
 | `link` | Sites and radio, see `linkQuery` | Budget and profile, see `linkResult` |
 | `antennas` | - | Typical antennas |
 | `antenna` | `text` and `name` of a file: MSI Planet or NSMA WG16.99.050 | One antenna |

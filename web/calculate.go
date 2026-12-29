@@ -82,7 +82,18 @@ func (s *Server) point(_ context.Context, q struct {
 	return o, err
 }
 
-// locate changes "latitude,longitude" or "E,N" to a position.
+// forms writes a position in all formats that locate reads.
+func (s *Server) forms(_ context.Context, q struct {
+	At position `json:"at"`
+}) ([]area.Form, error) {
+	p, err := q.At.point()
+	if err != nil {
+		return nil, err
+	}
+	return area.Forms(p), nil
+}
+
+// locate changes text to a position, see area.PointHelp.
 func (s *Server) locate(_ context.Context, q struct {
 	Text string `json:"text"`
 }) (position, error) {

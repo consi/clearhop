@@ -1,7 +1,10 @@
 import { batch, For, Show } from 'solid-js';
 import type { SetStoreFunction } from 'solid-js/store';
 import { Choice, Export, Field, Row } from './Fields.tsx';
+import type { MapView } from '../map/map.ts';
+import type { Point } from '../map/overlay.ts';
 import { Frame } from './Frame.tsx';
+import { Position } from './Position.tsx';
 import { modulations, noises, outage, presets, verdict, type Radio, type Result, type Station } from './link.ts';
 
 interface Props {
@@ -11,6 +14,11 @@ interface Props {
   result?: Result;
   error?: string;
   busy: boolean;
+  map?: MapView;
+  a?: Point;
+  /** nothing while it follows the pointer */
+  b?: Point;
+  onPlace(end: 'a' | 'b', at: Point): void;
   onAgain(): void;
   onSwap(): void;
   onClose(): void;
@@ -83,6 +91,10 @@ export function Calculator(p: Props) {
             p.setRadio('a', x.site);
             p.setRadio('b', x.site);
           })}>{x.name}</button>}</For>
+        </div>
+        <div class="ends">
+          <b>A</b><Position bare label="Position of A" map={p.map} at={p.a} onChange={(at) => p.onPlace('a', at)} />
+          <b>B</b><Position bare label="Position of B" map={p.map} at={p.b} onChange={(at) => p.onPlace('b', at)} />
         </div>
         <div class="sites">
           <span />

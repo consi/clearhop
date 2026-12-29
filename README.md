@@ -2,7 +2,7 @@
 
 RF planner for Poland: point-to-point links and sector coverage from 30 MHz to 100 GHz, on the lidar data of GUGiK (terrain, buildings and trees with a 1 m grid). It runs as one program with a map in the browser, and works offline after you get the data.
 
-Written by Marek Wajdzik SP9UP.
+Designed by Marek Wajdzik SP9UP.
 
 ![Sector coverage with a client and the terrain profile of its path](docs/screenshot.webp)
 
@@ -53,7 +53,7 @@ clearhop doctor fetch county:1404 --dry-run
 clearhop doctor fetch county:1404
 ```
 
-An area is a `voivodeship:`, `county:` or `municipality:`, a circle such as `52.43,19.46+15km`, or `poland`. You can stop at any time, and the same command continues. The first `fetch` also gets the climate maps from the ITU.
+An area is a `voivodeship:`, `county:` or `municipality:`, a circle such as `52.43,19.46+15km` or `JO92RK+15km`, or `poland`. You can stop at any time, and the same command continues. The first `fetch` also gets the climate maps from the ITU.
 
 GUGiK sends only 1 to 2 MB/s, so start with one county. After the conversion, 1 km² needs approximately 40 KB (all of Poland: 13 GB).
 
@@ -94,6 +94,8 @@ The server can run at the same time. It finds the changes without a restart. `--
   - A client uses the best sector, or the one that you select for it.
   - A sector without its mark is a draft: it stays in the plan, but the calculations ignore it. On the map, press the number of the selected sector to switch it.
   - Export: KMZ, GeoTIFF, PNG, CSV. The map does not calculate interference between sectors.
+- **Positions:** you can write or paste the position of each site, mast and client, and copy it in the format that you select. The search reads the same formats: degrees (`52.4321, 19.4621`, `52°25'55.56"N 19°27'43.56"E`), EPSG:2180, PL-2000, UTM, a Maidenhead locator (`JO92RK`), or an address from Google Maps or OpenStreetMap.
+- **Antenna files** stay in your browser. Under "Loaded files", you can give them another name or remove them.
 - **Models:** ITU-R P.530, P.1812 and P.2001, with P.833 for trees.
 
 Many users can work with one server. Their settings and plans stay in their browsers. **The server has no passwords**, so use it in your own network or behind a proxy that checks the users and passes WebSockets and the `Host` header.

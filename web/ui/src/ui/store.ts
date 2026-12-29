@@ -12,3 +12,6 @@ export function remember(key: string, v: unknown) {
     localStorage.setItem(`clearhop.${key}`, JSON.stringify(v));
   } catch { /* the settings stay only until the page closes */ }
 }
+
+/** sentence makes a message of the server a sentence. */
+export const sentence = (s: string) => s.charAt(0).toUpperCase() + s.slice(1) + (/[.!?]$/.test(s) ? '' : '.');

@@ -170,6 +170,18 @@ export class MapView {
     this.renderer.coverage.keep(this.renderer.gl, list);
     this.redraw();
   }
+  /** pin marks a position. */
+  pin(at?: Point) {
+    this.overlay.pin = at;
+    this.redraw();
+  }
+  /** show moves the map to a point if it is not on the screen. */
+  show([e, n]: Point) {
+    const [x, y] = this.cam.toScreen(e, n), edge = 60;
+    if (x > edge && y > edge && x < this.cam.width - edge && y < this.cam.height - edge) return;
+    this.cam.fly(e, n, Math.min(this.cam.scale, 20));
+    this.redraw();
+  }
   clearCover() {
     this.renderer.coverage.clear(this.renderer.gl);
     this.tell('stop');

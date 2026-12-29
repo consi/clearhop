@@ -162,6 +162,19 @@ details summary:hover { color: var(--ink); }
 .calculator form { padding: 14px 16px 16px; border-top: 1px solid var(--rule); display: grid; gap: 11px; background: color-mix(in srgb, var(--field) 45%, var(--paper)); border-radius: 0 0 8px 8px; }
 .calculator form details { display: block; }
 .calculator form details > :not(summary) { margin-top: 10px; }
+.position-field .number { padding-left: 7px; padding-right: 4px; }
+.position-field .number select { flex: none; width: 17px; height: 24px; margin-left: 2px; border: 0; background: none; color: var(--ink-2); font: inherit; font-size: 13px; padding: 0; cursor: pointer; }
+.position-field .icon { width: 24px; height: 24px; margin-top: -2px; flex: none; }
+.position-field input { font-size: 12.5px; text-overflow: ellipsis; }
+.position-field .bad { font-size: 13px; line-height: 1.35; overflow-wrap: anywhere; }
+.pin { display: flex; align-items: start; gap: 4px; padding: 2px 6px 8px 10px; }
+.pin .field { flex: 1; }
+.ends { display: grid; grid-template-columns: 22px minmax(0, 1fr); gap: 6px 10px; align-items: start; }
+.ends > b { display: grid; place-items: center; height: 22px; margin-top: 6px; border-radius: 50%; padding-top: 2px; font-size: 12px; color: var(--on-accent); background: var(--accent); }
+.enter { grid-column: 1 / -1; display: grid; gap: 4px; padding-bottom: 6px; }
+.files ul { list-style: none; padding: 0; }
+.files li { display: flex; align-items: center; gap: 8px; min-height: 34px; }
+.files li input { flex: 1; min-width: 0; font: inherit; font-size: 14px; color: var(--ink); background: none; border: 0; border-bottom: 1px solid var(--rule); padding: 4px 0 2px; }
 .sites { display: grid; grid-template-columns: auto 1fr 1fr; gap: 6px 10px; align-items: center; font-size: 13px; }
 .sites > b { justify-self: center; display: grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; padding-top: 2px; font-size: 12px; color: var(--on-accent); background: var(--accent); }
 .unseen { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }

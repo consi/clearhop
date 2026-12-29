@@ -6,7 +6,8 @@ import type { Point, SectorMarks } from '../map/overlay.ts';
 import { Choice, download, Export, Field } from './Fields.tsx';
 import { Frame } from './Frame.tsx';
 import { modulations, noises, verdict, type Noise, type Result } from './link.ts';
-import { recall, remember } from './store.ts';
+import { Position } from './Position.tsx';
+import { recall, remember, sentence } from './store.ts';
 import { begin } from './tasks.ts';
 
 /** An antenna as the server sends it. The cuts are text, so they can go back in a query. */
@@ -28,7 +29,6 @@ const one = (p: Point): Point => [Math.round(p[0] * 10) / 10, Math.round(p[1] * 
 const same = (a: Point, b: Point) => a[0] === b[0] && a[1] === b[1];
 const far = (a: Point, b: Point) => Math.hypot(a[0] - b[0], a[1] - b[1]);
 const number = (l: { name: string }[]) => 1 + Math.max(0, ...l.map((x) => +x.name || 0));
-const sentence = (t: string) => `${t.charAt(0).toUpperCase()}${t.slice(1)}.`;
 
 /** createSector has the state of the coverage planner. It lives as long as the page. */
 export function createSector(map: () => MapView | undefined, online: () => boolean, version: () => string) {
@@ -385,11 +385,53 @@ export function createSector(map: () => MapView | undefined, online: () => boole
       const a = await map()!.call<Wire>('antenna', { text: await f.text(), name: f.name.replace(/\.\w+$/, '') });
       if (typical().some((t) => t.name === a.name)) a.name += ' (file)';
       batch(() => {
-        const used = new Set(sectors().map((s) => s.antenna));
-        setCustom([...custom().filter((x) => x.name !== a.name && used.has(x.name)), a]);
+        setCustom([...custom().filter((x) => x.name !== a.name), a]); // a new version of a file has the same name
         put({ antenna: a.name, gain: Math.round(a.peak * 10) / 10 });
       });
     },
+    custom,
+    /** rename changes the name of a loaded antenna, also in the sectors that use it. It returns a problem as text. */
+    rename(name: string, to: string): string {
+      to = to.trim();
+      if (!to || to === name) return '';
+      if (antennas().some((x) => x.wire.name === to)) return 'Another antenna has this name.';
+      batch(() => {
+        setPlan('sectors', (s) => s.antenna === name, 'antenna', to);
+        if (set.antenna === name) setSet('antenna', to);
+        setCustom(custom().map((x) => (x.name === name ? { ...x, name: to } : x)));
+      });
+      return '';
+    },
+    /** users returns the names of the sectors with an antenna. */
+    users: (name: string) => sectors().filter((s) => s.antenna === name).map((s) => s.name),
+    /** forget removes a loaded antenna that no sector uses. */
+    forget(name: string) {
+      if (sectors().some((s) => s.antenna === name)) return;
+      batch(() => {
+        if (set.antenna === name) setSet('antenna', usual.antenna);
+        setCustom(custom().filter((x) => x.name !== name));
+      });
+    },
+    /** move puts the mast of the selected sector at a position. Without a sector, it makes the first one. */
+    move(at: Point) {
+      const s = current();
+      if (!s) add(at);
+      else {
+        const from: Point = [...s.site];
+        setPlan('sectors', (x) => same(x.site, from), 'site', [...at]);
+      }
+      map()?.show(at);
+    },
+    moveClient(id: string, at: Point) {
+      setPlan('clients', (c) => c.id === id, 'at', [...at]);
+      map()?.show(at);
+    },
+    /** put a new mast or client at a position from a text */
+    enter(at: Point) {
+      this.click(at);
+      map()?.show(at);
+    },
+    map,
     look, speed,
     /** file counts the places of a file and gives the area for it. */
     file() {
@@ -483,7 +525,7 @@ export function SectorPanel(p: { s: SectorState }) {
                   <button type="button" class="quiet" onClick={s.beside}>Same mast</button>
                   <button type="button" class="quiet" aria-pressed={s.adding() === 'sector'} onClick={() => s.setAdding(s.adding() === 'sector' ? undefined : 'sector')}>{s.adding() === 'sector' ? 'Cancel' : 'New mast'}</button>
                 </span>
-                <Show when={s.adding() === 'sector'}><p class="hint">Press the map for the new mast.</p></Show>
+                <Show when={s.adding() === 'sector'}><div class="enter"><p class="hint">Press the map for the new mast, or enter its position.</p><Position bare label="Position of the new mast" map={s.map()} onChange={(at) => s.enter(at)} /></div></Show>
                 <ul>
                   <For each={s.sectors()}>
                     {(q) => (
@@ -522,7 +564,7 @@ export function SectorPanel(p: { s: SectorState }) {
               <div class="clients">
                 <h3>Clients</h3>
                 <button type="button" class="quiet" aria-pressed={s.adding() === 'client'} onClick={() => s.setAdding(s.adding() === 'client' ? undefined : 'client')}>{s.adding() === 'client' ? 'Done' : 'Add on the map'}</button>
-                <Show when={s.adding() === 'client'}><p class="hint">Press the map for each client.</p></Show>
+                <Show when={s.adding() === 'client'}><div class="enter"><p class="hint">Press the map for each client, or enter its position.</p><Position bare label="Position of the new client" map={s.map()} onChange={(at) => s.enter(at)} /></div></Show>
                 <ul>
                   <For each={s.clients()}>
                     {(c) => {
@@ -537,6 +579,7 @@ export function SectorPanel(p: { s: SectorState }) {
                           </button>
                           <button type="button" class="icon" aria-label={`Remove client ${c.name}`} onClick={() => s.remove(c.id)}><svg viewBox="0 0 16 16"><path d="m5 5 6 6m0-6-6 6" /></svg></button>
                           <Show when={c.id === s.selected()}>
+                            <Position label="Position" map={s.map()} at={c.at} onChange={(at) => s.moveClient(c.id, at)} />
                             <Show when={s.sectors().length > 1}>
                               <label class="field"><span>Sector</span>
                                 <select value={c.sector ?? ''} onChange={(e) => s.adjust(c.id, { sector: e.currentTarget.value || undefined })}>
@@ -573,6 +616,7 @@ export function SectorPanel(p: { s: SectorState }) {
             read(e.dataTransfer?.files[0]);
           }}>
             <Show when={s.current()}>{(q) => <h3>Sector {q().name}{q().off ? ', draft' : ''}</h3>}</Show>
+            <Position label={(s.current() && s.sectors().filter((x) => same(x.site, s.current()!.site)).length > 1) ? 'Position of the mast, for all its sectors' : 'Position of the mast'} map={s.map()} at={s.current()?.site} onChange={(at) => s.move(at)} />
             <div class="field">
               <label for="antenna">Antenna</label>
               <div class="antenna">
@@ -583,6 +627,28 @@ export function SectorPanel(p: { s: SectorState }) {
                 <input ref={input} type="file" hidden accept=".msi,.pln,.adf,.ant,.txt" onChange={(e) => read(e.currentTarget.files?.[0])} />
               </div>
               <Show when={problem()}><p class="bad" role="alert">{problem()}</p></Show>
+              <Show when={s.custom().length}>
+                <details class="files">
+                  <summary>Loaded files ({s.custom().length})</summary>
+                  <ul>
+                    <For each={s.custom().map((a) => a.name)}>
+                      {(name) => (
+                        <li>
+                          <input type="text" value={name} aria-label={`Name of ${name}`} title="Change the name" onChange={(e) => {
+                            const p = s.rename(name, e.currentTarget.value);
+                            setProblem(p);
+                            if (p || !e.currentTarget.value.trim()) e.currentTarget.value = name;
+                          }} onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()} />
+                          <Show when={s.users(name).length} fallback={<button type="button" class="icon" aria-label={`Remove ${name}`} title="Remove" onClick={() => s.forget(name)}><svg viewBox="0 0 16 16"><path d="m5 5 6 6m0-6-6 6" /></svg></button>}>
+                            <span class="hint">sector {s.users(name).join(', ')}</span>
+                          </Show>
+                        </li>
+                      )}
+                    </For>
+                  </ul>
+                  <p class="hint">To replace a file, load it again with the same name. An antenna that a sector uses cannot be removed.</p>
+                </details>
+              </Show>
             </div>
             <Show when={s.antenna()}>
               {(a) => (

@@ -122,7 +122,7 @@ county:1404                   a county by TERYT code or name
 voivodeship:mazowieckie       a voivodeship
 municipality:"Gostynin"       a municipality
 gostyniński                   a name alone, if only one area matches
-52.43,19.46+10km              a circle around latitude,longitude
+52.43,19.46+10km              a circle around a point, in any form that ParsePoint reads
 bbox:500000,490000,520000,505000   E,N,E,N in EPSG:2180, metres`
 
 // ParseArea changes user text into an area.
@@ -150,10 +150,15 @@ func (m *Map) ParseArea(s string) (*Area, error) {
 		}
 		return &Area{Key: fmt.Sprintf("bbox:%.0f,%.0f,%.0f,%.0f", b.MinE, b.MinN, b.MaxE, b.MaxN), Name: fmt.Sprintf("%.1f × %.1f km box", (b.MaxE-b.MinE)/1e3, (b.MaxN-b.MinN)/1e3), Bounds: b, m: m}, nil
 	}
-	if at, rad, ok := strings.Cut(low, "+"); ok && strings.Contains(at, ",") {
+	if at, rad, ok := cutLast(low, "+"); ok && strings.ContainsAny(at, "0123456789") {
 		p, err := ParsePoint(at)
 		if err != nil {
 			return nil, err
+		}
+		if !simplePoint.MatchString(at) { // the key has only one form
+			lat, lon := p.LatLon()
+			at = fmt.Sprintf("%.6f,%.6f", lat, lon)
+			p = ridgeline.FromLatLon(math.Round(lat*1e6)/1e6, math.Round(lon*1e6)/1e6)
 		}
 		k := 1000.0
 		num := strings.TrimSuffix(rad, "km")
@@ -226,20 +231,4 @@ func (m *Map) byCode(key, name, code string) (*Area, error) {
 		return nil, fmt.Errorf("area %s has no boundary", key)
 	}
 	return &Area{Key: key, Name: name, Bounds: b, code: code, m: m}, nil
-}
-
-// ParsePoint reads "latitude,longitude" in degrees or "E,N" in EPSG:2180 metres.
-func ParsePoint(s string) (ridgeline.Point, error) {
-	a, b, ok := strings.Cut(s, ",")
-	x, e1 := strconv.ParseFloat(strings.TrimSpace(a), 64)
-	y, e2 := strconv.ParseFloat(strings.TrimSpace(b), 64)
-	switch {
-	case !ok || e1 != nil || e2 != nil:
-		return ridgeline.Point{}, fmt.Errorf("point %q: use latitude,longitude (52.43,19.46) or E,N in EPSG:2180", s)
-	case x >= 48.5 && x <= 55.5 && y >= 13.5 && y <= 24.5:
-		return ridgeline.FromLatLon(x, y), nil
-	case x > 100000 && x < 900000 && y > 100000 && y < 900000:
-		return ridgeline.Point{E: x, N: y}, nil
-	}
-	return ridgeline.Point{}, fmt.Errorf("point %q is not in Poland", s)
 }

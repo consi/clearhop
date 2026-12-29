@@ -24,6 +24,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/consi/clearhop/area"
 	"github.com/consi/clearhop/link"
 	"github.com/consi/clearhop/ridgeline"
 	"github.com/consi/clearhop/ridgeline/view"
@@ -208,6 +209,15 @@ func TestServer(t *testing.T) {
 		t.Errorf("a point without data: %s %+v", e, p)
 	}
 	var at position
+	var forms []area.Form
+	if e := c.call("forms", map[string]any{"at": []float64{500000, 500000}}, &forms); e != "" || len(forms) != 7 {
+		t.Error(e, forms)
+	}
+	for _, f := range forms {
+		if e := c.call("locate", map[string]any{"text": f.Text}, &at); e != "" || math.Hypot(at[0]-500000, at[1]-500000) > 20 {
+			t.Error(f, e, at)
+		}
+	}
 	if e := c.call("locate", map[string]any{"text": "52.0, 19.0"}, &at); e != "" || math.Abs(at[0]-500000) > 1 {
 		t.Error(e, at)
 	}

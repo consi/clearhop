@@ -446,6 +446,8 @@ func (q *session) calculate(ctx context.Context, r request) (any, error) {
 		return call(ctx, r.Params, q.s.point)
 	case "locate":
 		return call(ctx, r.Params, q.s.locate)
+	case "forms":
+		return call(ctx, r.Params, q.s.forms)
 	case "antennas":
 		return typicalAntennas(), nil
 	case "antenna":

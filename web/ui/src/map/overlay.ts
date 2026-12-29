@@ -56,6 +56,8 @@ export class Overlay {
   private frame = 0;
   /** the points of the last picture that the user can move */
   handles: Handle[] = [];
+  /** a position that the user looked for */
+  pin?: Point;
 
   constructor(private canvas: HTMLCanvasElement, private ask: (items: Item[]) => void) {
     this.g = canvas.getContext('2d')!;
@@ -112,6 +114,7 @@ export class Overlay {
     if (layers.names) this.names(cam, ratio, theme);
     g.setTransform(ratio, 0, 0, ratio, 0, 0);
     this.handles = [];
+    if (this.pin) this.mark(cam, theme, this.pin); // below the other points, so they win
     if (sector) this.sector(cam, theme, sector, link);
     this.link(cam, theme, link);
   }
@@ -321,6 +324,22 @@ export class Overlay {
       }
       this.handles.push({ id: q.id, x, y });
     }
+  }
+
+  private mark(cam: Camera, theme: Theme, p: Point) {
+    const g = this.g, [x, y] = cam.toScreen(...p);
+    for (const [w, c] of [[6, theme.halo], [2.5, theme.ink]] as const) {
+      g.lineWidth = w;
+      g.strokeStyle = c;
+      g.beginPath();
+      g.arc(x, y, 9, 0, 7);
+      for (const [a, b] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        g.moveTo(x + 5 * a, y + 5 * b);
+        g.lineTo(x + 15 * a, y + 15 * b);
+      }
+      g.stroke();
+    }
+    this.handles.push({ id: 'pin', x, y });
   }
 
   private link(cam: Camera, theme: Theme, l: LinkView) {

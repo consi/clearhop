@@ -74,6 +74,10 @@ RF planner for Poland: links and sector coverage from 30 MHz to 100 GHz, on open
 - The sea is found from water at sea level. Coastal zones know only the coast on the path.
 - All antennas become a `link.Pattern`. In it, vertical angles are positive downward, as in MSI files. NSMA files are positive upward. An MSI gain without a unit is in dBd.
 
+## Positions
+
+`area/point.go` reads and writes all formats of positions, for the browser and for `doctor`. The browser asks the server (`locate`, `forms`), so there is no projection in TypeScript. If you add a format, `ParsePoint` must read what `Forms` writes, because `TestForms` compares them.
+
 ## Coverage
 
 - The server sends only the path loss and the elevation for isotropic antennas (`web/cover.go`). The browser adds the antenna, power and threshold in a shader, so a turn of the antenna needs no calculation.
