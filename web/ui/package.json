@@ -1,0 +1,20 @@
+{
+  "name": "clearhop-ui",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "test": "node --test src/map/*.test.ts"
+  },
+  "dependencies": {
+    "@fontsource-variable/overpass": "^6.0.1",
+    "solid-js": "^1.9.21"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6",
+    "vite-plugin-solid": "^2.11.17"
+  }
+}

@@ -1,0 +1,21 @@
+[Unit]
+Description=Clearhop RF planner
+After=network.target
+
+[Service]
+User=clearhop
+Group=clearhop
+StateDirectory=clearhop
+Environment=CLEARHOP_DATA=/var/lib/clearhop
+Environment=CLEARHOP_LISTEN=127.0.0.1:8080
+EnvironmentFile=-/etc/default/clearhop
+ExecStart=/usr/bin/clearhop web --listen ${CLEARHOP_LISTEN} --no-color
+Restart=on-failure
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,675 @@
+package web
+
+import (
+	"archive/zip"
+	"bytes"
+	"compress/flate"
+	"context"
+	"encoding/binary"
+	"encoding/csv"
+	"encoding/json"
+	"encoding/xml"
+	"image/png"
+	"io"
+	"math"
+	"net"
+	"net/http"
+	"os"
+	"path"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"github.com/consi/clearhop/link"
+	"github.com/consi/clearhop/ridgeline"
+	"github.com/consi/clearhop/ridgeline/view"
+)
+
+// land has data in the west half: ground at 100 m with a wall of 40 m.
+type land struct{}
+
+func (land) Rows(_ context.Context, _, _ int, t, o []int32) error {
+	for i := range t {
+		t[i], o[i] = 10000, 0
+		if i%ridgeline.TileSize == 5000 {
+			o[i] = 4000
+		}
+	}
+	return nil
+}
+
+var testTile = ridgeline.TileID{E: 30, N: 32}
+
+func start(t *testing.T) (dir, address string) {
+	t.Helper()
+	dir = t.TempDir()
+	const w = ridgeline.TileSize / 8
+	src := make([]uint8, w*w)
+	for i := range src {
+		if i%w < w/2 {
+			src[i] = 1
+		}
+	}
+	d, _, err := ridgeline.EncodeTile(t.Context(), ridgeline.TileSpec{ID: testTile, Sources: []ridgeline.Source{{Kind: ridgeline.NoData}, {Kind: ridgeline.LidarEVRF, Year: 2025, StepCM: 100, SigmaTerrain: 3, SigmaSurface: 3}}, CellSource: src}, land{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := ridgeline.Climate{North: 55, West: 14, Step: 11, W: 2, H: 2}
+	for name, v := range map[string]float64{"rain001": 27, "dn65": -163, "dn50": -39} {
+		c.Fields = append(c.Fields, ridgeline.Field{Name: name, Scale: 100, Values: []float64{v, v, v, v}})
+	}
+	b, err := c.Bytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ridgeline.WriteTile(dir, testTile, d); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ridgeline.ClimateFile), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st, err := ridgeline.Open(dir, ridgeline.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(st, Options{Report: t.Errorf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(t.Context())
+	done := make(chan error)
+	go func() { done <- s.Run(ctx, l) }()
+	t.Cleanup(func() {
+		stop()
+		if err := <-done; err != nil {
+			t.Error("server:", err)
+		}
+		st.Close()
+	})
+	return dir, l.Addr().String()
+}
+
+type client struct {
+	*testing.T
+	c *websocket.Conn
+}
+
+func connect(t *testing.T, address string) client {
+	t.Helper()
+	c, _, err := websocket.Dial(t.Context(), "ws://"+address+"/ws", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.SetReadLimit(1 << 24)
+	t.Cleanup(func() { c.CloseNow() })
+	return client{t, c}
+}
+
+// wait reads messages until the function accepts one.
+func (c client) wait(ok func(kind websocket.MessageType, b []byte) bool) {
+	c.Helper()
+	ctx, stop := context.WithTimeout(c.Context(), 3*time.Minute) // coverage is slow with the race detector
+	defer stop()
+	for {
+		kind, b, err := c.c.Read(ctx)
+		if err != nil {
+			c.Fatal(err)
+		}
+		if ok(kind, b) {
+			return
+		}
+	}
+}
+func (c client) state(ok func(stateEvent) bool) (e stateEvent) {
+	c.Helper()
+	c.wait(func(k websocket.MessageType, b []byte) bool {
+		e = stateEvent{}
+		return k == websocket.MessageText && json.Unmarshal(b, &e) == nil && e.Event == "state" && ok(e)
+	})
+	return
+}
+func (c client) call(method string, params, result any) string {
+	c.Helper()
+	p, _ := json.Marshal(params)
+	q, _ := json.Marshal(request{ID: 7, Method: method, Params: p})
+	if err := c.c.Write(c.Context(), websocket.MessageText, q); err != nil {
+		c.Fatal(err)
+	}
+	var a struct {
+		ID     int
+		Result json.RawMessage
+		Error  string
+	}
+	c.wait(func(k websocket.MessageType, b []byte) bool {
+		return k == websocket.MessageText && !bytes.Contains(b, []byte(`"event"`)) && json.Unmarshal(b, &a) == nil && a.ID == 7
+	})
+	if a.Error == "" {
+		if err := json.Unmarshal(a.Result, result); err != nil {
+			c.Fatal(err)
+		}
+	}
+	return a.Error
+}
+
+func ask(kind, planes byte, k view.Key) []byte {
+	le := binary.LittleEndian
+	return le.AppendUint16(le.AppendUint16([]byte{kind, planes, k.Level}, k.X), k.Y)
+}
+
+func TestServer(t *testing.T) {
+	dir, address := start(t)
+	c := connect(t, address)
+	s := c.state(func(e stateEvent) bool { return e.Ready == 1 })
+	b := testTile.Bounds()
+	if s.Tiles != 1 || !s.Climate || s.Bounds == nil || *s.Bounds != [4]float64{b.MinE, b.MinN, b.MinE + 8191, b.MaxN} {
+		t.Errorf("%+v %v", s, s.Bounds) // the area is the part with data, not the complete tile
+	}
+
+	k := view.Key{Level: 2, X: uint16(b.MinE/1024) + 4, Y: uint16(b.MinN / 1024)}
+	c.c.Write(t.Context(), websocket.MessageBinary, ask(msgWant, 1|2, k))
+	c.wait(func(kind websocket.MessageType, m []byte) bool {
+		if kind != websocket.MessageBinary {
+			return false
+		}
+		if m[0] != msgTiles || readItem(m[1:]) != (item{3, k}) || m[7] != 0 {
+			t.Fatalf("% x", m[:8])
+		}
+		n, i := binary.Uvarint(m[8:])
+		if n < 20 || len(m) < 8+i+int(n) {
+			t.Error("the terrain has", n, "bytes")
+		}
+		return true
+	})
+	c.c.Write(t.Context(), websocket.MessageBinary, ask(msgWant, borderBit, view.Key{Level: 7, X: 3, Y: 3}))
+	c.wait(func(kind websocket.MessageType, m []byte) bool {
+		if kind != websocket.MessageBinary {
+			return false
+		}
+		if m[0] != msgBorders || len(m) < 500 {
+			t.Error("boundaries:", len(m), "bytes")
+		}
+		return true
+	})
+
+	var p pointResult
+	if e := c.call("point", map[string]any{"at": []float64{b.MinE + 100, b.MinN + 100}}, &p); e != "" || p.Terrain == nil || math.Abs(*p.Terrain-100) > .2 || p.Survey == "" {
+		t.Errorf("%s %+v", e, p)
+	}
+	p = pointResult{}
+	if e := c.call("point", map[string]any{"at": []float64{b.MaxE - 100, b.MinN + 100}}, &p); e != "" || p.Terrain != nil {
+		t.Errorf("a point without data: %s %+v", e, p)
+	}
+	var at position
+	if e := c.call("locate", map[string]any{"text": "52.0, 19.0"}, &at); e != "" || math.Abs(at[0]-500000) > 1 {
+		t.Error(e, at)
+	}
+	q := linkQuery{A: station{position{b.MinE + 1000, b.MinN + 5000}, 20, 23, 20, 0}, B: station{position{b.MinE + 4000, b.MinN + 5000}, 20, 23, 20, 0}, GHz: 5.8, MHz: 40, SNR: 20}
+	var r linkResult
+	if e := c.call("link", q, &r); e != "" || r.Margin < 10 || r.Clearance < 1 || math.Abs(r.Distance-3) > .01 || len(r.Profile.At) != len(r.Profile.Kind) || len(r.Profile.At) > profilePoints+2 {
+		t.Errorf("%s %+v", e, r)
+	}
+	free := r.Margin
+	low := q
+	low.GHz, low.Noise = .1, "quiet"
+	var quietPlace, city linkResult
+	e1 := c.call("link", low, &quietPlace)
+	low.Noise = "city"
+	if e2 := c.call("link", low, &city); e1+e2 != "" || city.Threshold < quietPlace.Threshold+10 {
+		t.Error("the place has no effect on the noise at 100 MHz", e1, e2, city.Threshold, quietPlace.Threshold)
+	}
+	q.B.Power, q.B.Loss = 14, 2 // each direction has its own budget
+	if e := c.call("link", q, &r); e != "" || math.Abs(free-r.Margin-8) > .01 || math.Abs(r.Received-r.Up-6) > .01 {
+		t.Errorf("%s %+v", e, r)
+	}
+	q.B.At[0] = b.MinE + 7000 // behind the wall
+	if e := c.call("link", q, &r); e != "" || r.Margin > free-10 || r.Clearance > 0 || math.Abs(r.Worst-4000) > 3 {
+		t.Errorf("%s %+v", e, r)
+	}
+	for _, x := range []struct {
+		change func(*linkQuery)
+		want   string
+	}{
+		{func(q *linkQuery) { q.GHz = 200 }, "frequency"},
+		{func(q *linkQuery) { q.A.Height = -1 }, "site A: height"},
+		{func(q *linkQuery) { q.B.Gain = 99 }, "site B: antenna gain"},
+		{func(q *linkQuery) { q.B.At = position{b.MaxE - 5, b.MinN + 5000} }, "no terrain data"},
+		{func(q *linkQuery) { q.B.At = position{9e5, 9e5} }, "longer than"},
+		{func(q *linkQuery) { q.B.At = position{-5, 0} }, "not in Poland"},
+		{func(q *linkQuery) { q.Model = "x" }, "unknown model"},
+		{func(q *linkQuery) { q.Model = "p2001" }, "time"},
+	} {
+		w := q
+		x.change(&w)
+		if e := c.call("link", w, &r); !strings.Contains(e, x.want) {
+			t.Errorf("%q is not in %q", x.want, e)
+		}
+	}
+	if e := c.call("format", nil, &r); !strings.Contains(e, "unknown method") {
+		t.Error(e)
+	}
+
+	// the server finds a change of the data
+	if err := os.Remove(testTile.Path(dir)); err != nil {
+		t.Fatal(err)
+	}
+	if e := c.state(func(e stateEvent) bool { return e.Version != s.Version }); e.Tiles != 0 || e.Bounds != nil {
+		t.Errorf("%+v", e)
+	}
+
+	// bad messages end the connection
+	for _, m := range [][]byte{{}, {9}, {msgWant, 1, 2}, ask(msgWant, 0, k), ask(msgWant, 1, view.Key{Level: 40})} {
+		x := connect(t, address)
+		x.c.Write(t.Context(), websocket.MessageBinary, m)
+		ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+		for err := error(nil); err == nil; {
+			_, _, err = x.c.Read(ctx)
+		}
+		if ctx.Err() != nil {
+			t.Errorf("no end of the connection after % x", m)
+		}
+		stop()
+	}
+	if _, _, err := websocket.Dial(t.Context(), "ws://"+address+"/ws", &websocket.DialOptions{HTTPHeader: http.Header{"Origin": {"https://example.org"}}}); err == nil {
+		t.Error("a page of another site can connect")
+	}
+}
+
+func TestSector(t *testing.T) {
+	_, address := start(t)
+	c := connect(t, address)
+	b := testTile.Bounds()
+	var list []antenna
+	if e := c.call("antennas", map[string]any{}, &list); e != "" || len(list) != len(link.Shapes) || len(list[0].H) != 360 {
+		t.Fatal(e, len(list))
+	}
+	a := list[1]
+	if a.Width < 88 || a.Width > 92 {
+		t.Error(a.Name, a.Width)
+	}
+	if e := c.call("antenna", map[string]any{"text": "hello"}, &a); !strings.Contains(e, "not an antenna file") {
+		t.Error(e)
+	}
+	turned := sector{Azimuth: 200, Tilt: 3, Skew: 10, antenna: a}
+	q := coverQuery{Site: position{b.MinE + 3000, b.MinN + 6000}, Height: 40, ClientHeight: 10, Radius: 2500, GHz: 5.8}
+	p, _ := json.Marshal(q)
+	r, _ := json.Marshal(request{ID: 9, Method: "cover", Params: p})
+	c.c.Write(t.Context(), websocket.MessageText, r)
+
+	// the browser gets three maps, and the last one has all rows
+	le := binary.LittleEndian
+	rows, passes, width := 0, map[byte]bool{}, 0
+	var loss, angle []byte
+	var step, west, north, noise float64
+	c.wait(func(kind websocket.MessageType, m []byte) bool {
+		if kind == websocket.MessageText {
+			var x answer
+			json.Unmarshal(m, &x)
+			if x.ID == 9 && x.Error != "" {
+				t.Fatal(x.Error)
+			}
+			return x.ID == 9 && !bytes.Contains(m, []byte(`"event"`))
+		}
+		if m[0] != msgCover || le.Uint32(m[1:]) != 9 {
+			t.Fatalf("% x", m[:8])
+		}
+		if passes[m[5]] = true; m[5] != 2 {
+			return false
+		}
+		f := func(i int) float64 { return math.Float64frombits(le.Uint64(m[6+8*i:])) }
+		west, north, step, noise = f(0), f(1), f(2), f(3)
+		width = int(le.Uint16(m[38:]))
+		n := int(le.Uint16(m[44:]))
+		if int(le.Uint16(m[42:])) != rows {
+			t.Error("the rows are not in sequence")
+		}
+		rows += n
+		z, err := io.ReadAll(flate.NewReader(bytes.NewReader(m[46:])))
+		if err != nil || len(z) != 2*n*width {
+			t.Fatal(len(z), err)
+		}
+		for i := range z {
+			if i%width > 0 {
+				z[i] += z[i-1]
+			}
+		}
+		loss, angle = append(loss, z[:n*width]...), append(angle, z[n*width:]...)
+		return false
+	})
+	if len(passes) != 3 || rows != width || step != 10 {
+		t.Fatal(passes, rows, width, step)
+	}
+
+	// the map, the export and the complete calculation of a link give the same margin
+	const power, gain, clientGain, clientPower, cable, mhz, snr = 23., 17., 20., 18., 1., 40., 20.
+	threshold := noise + 10*math.Log10(mhz) + snr
+	post := func(format string, body map[string]any) (string, []byte) {
+		t.Helper()
+		body["format"] = format
+		var e exportResult
+		if problem := c.call("export", body, &e); problem != "" {
+			return problem, nil
+		}
+		r, err := http.Get("http://" + address + e.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Body.Close()
+		o, _ := io.ReadAll(r.Body)
+		if len(o) != e.Size || !strings.Contains(r.Header.Get("Content-Disposition"), e.Name) || r.StatusCode != 200 {
+			t.Error(format, len(o), e, r.Header)
+		}
+		if r, err := http.Get("http://" + address + e.URL); err != nil || r.StatusCode != http.StatusNotFound {
+			t.Error("the file is there two times", err)
+		}
+		return "", o
+	}
+	cover := map[string]any{"cover": map[string]any{"clientHeight": q.ClientHeight, "sectors": []sectorSite{{Name: "North", Site: q.Site, Height: q.Height, Radius: q.Radius, GHz: q.GHz, Threshold: threshold, Sector: turned, Gain: gain, Power: power, Loss: cable}}, "clientGain": clientGain, "clientPower": clientPower, "clientLoss": cable,
+		"clients": []clientSite{{Name: "Client <1>", At: position{b.MinE + 3500, b.MinN + 6500}, Height: 12, Gain: 23, Power: 18}}}}
+	code, tif := post("tif", cover)
+	if code != "" || string(tif[:4]) != "II*\x00" {
+		t.Fatal(code, len(tif))
+	}
+	grid := tif[len(tif)-4*width*width:]
+	mounted := turned.mounted(gain)
+	most := 0.
+	for _, at := range [][2]int{{300, 250}, {250, 400}, {120, 260}, {200, 420}, {255, 180}, {430, 300}, {449, 250}} {
+		k := at[1]*width + at[0]
+		x := position{west + float64(at[0])*step, north - float64(at[1])*step}
+		var r linkResult
+		l := linkQuery{A: station{q.Site, q.Height, gain, power, cable}, B: station{x, q.ClientHeight, clientGain, clientPower, cable}, GHz: q.GHz, MHz: mhz, SNR: snr, Sector: &turned}
+		if e := c.call("link", l, &r); e != "" {
+			t.Fatal(e)
+		}
+		fromFile := float64(math.Float32frombits(le.Uint32(grid[4*k:]))) - threshold - (power - clientPower)
+		az := math.Atan2(x[0]-q.Site[0], x[1]-q.Site[1])*180/math.Pi - turned.Azimuth
+		fromMap := clientPower - 2*cable + clientGain + mounted.Gain(az, (float64(angle[k])-128)*angleStep) - (lossStart + (float64(loss[k])-1)*lossStep) - threshold
+		most = math.Max(most, math.Max(math.Abs(fromFile-r.Margin), math.Abs(fromMap-r.Margin)))
+		t.Logf("%.2f km: link %.2f dB, export %.2f dB, map %.2f dB", r.Distance, r.Margin, fromFile, fromMap)
+	}
+	if most > 1 {
+		t.Errorf("the margins are up to %.2f dB different", most)
+	}
+
+	for format, want := range map[string][]string{"kmz": {"doc.kml", "coverage.png"}, "png": {"coverage.png", "coverage.pgw", "coverage.prj"}} {
+		code, o := post(format, cover)
+		z, err := zip.NewReader(bytes.NewReader(o), int64(len(o)))
+		if code != "" || err != nil || len(z.File) != len(want) {
+			t.Fatal(format, code, err)
+		}
+		for i, f := range z.File {
+			r, _ := f.Open()
+			x, _ := io.ReadAll(r)
+			if f.Name != want[i] {
+				t.Error(f.Name)
+			}
+			switch path.Ext(f.Name) {
+			case ".png":
+				if _, err := png.Decode(bytes.NewReader(x)); err != nil {
+					t.Error(format, err)
+				}
+			case ".kml":
+				checkXML(t, x)
+			}
+		}
+	}
+	if code, o := post("csv", cover); code != "" || bytes.Count(o, []byte("\n")) < 150000 {
+		t.Error("CSV:", code, len(o))
+	}
+	l := map[string]any{"link": linkQuery{A: station{q.Site, 20, 23, 20, 0}, B: station{position{b.MinE + 4500, b.MinN + 5000}, 20, 23, 20, 0}, GHz: 5.8, MHz: 40, SNR: 20}}
+	if code, o := post("kml", l); code != "" {
+		t.Error("KML:", code)
+	} else {
+		checkXML(t, o)
+	}
+	if code, o := post("csv", l); code != "" || bytes.Count(o, []byte("\n")) < 1500 {
+		t.Error("profile:", code, len(o))
+	}
+	if code, o := post("geojson", l); code != "" || !json.Valid(o) {
+		t.Error("GeoJSON:", code)
+	}
+	if code, _ := post("doc", l); !strings.Contains(code, "unknown format") {
+		t.Error("unknown format:", code)
+	}
+}
+
+// A detail map has more places than the usual one, and a movement calculates only the new places.
+func TestDetail(t *testing.T) {
+	_, address := start(t)
+	c := connect(t, address)
+	b := testTile.Bounds()
+	q := coverQuery{Site: position{b.MinE + 3000, b.MinN + 6000}, Height: 40, ClientHeight: 10, Radius: 5000, GHz: 5.8}
+	id := 100
+	detail := func(west float64) (width, height, places int, r coverResult) {
+		t.Helper()
+		id++
+		p, _ := json.Marshal(detailQuery{q, [4]float64{west, b.MinN + 6000, west + 600, b.MinN + 6400}, 3})
+		m, _ := json.Marshal(request{ID: id, Method: "detail", Params: p})
+		c.c.Write(t.Context(), websocket.MessageText, m)
+		c.wait(func(kind websocket.MessageType, m []byte) bool {
+			if kind == websocket.MessageText {
+				if strings.Contains(string(m), `"event"`) {
+					return false
+				}
+				x := answer{Result: &r}
+				json.Unmarshal(m, &x)
+				if x.ID == id && x.Error != "" {
+					t.Fatal(x.Error)
+				}
+				return x.ID == id
+			}
+			if m[0] == msgCover {
+				if m[5] != passDetail {
+					t.Error("pass", m[5])
+				}
+				le := binary.LittleEndian
+				width, height = int(le.Uint16(m[38:])), int(le.Uint16(m[40:]))
+				places += width * int(le.Uint16(m[44:]))
+			}
+			return false
+		})
+		return
+	}
+	w, h, n, r := detail(b.MinE + 4000)
+	if r.Step != 2.5 || w != 241 || h != 161 || n != w*h {
+		t.Error(w, h, n, r)
+	}
+	if _, _, n, _ = detail(b.MinE + 4100); n != w*h {
+		t.Error("the second map is not complete:", n)
+	}
+
+	// the export of this part has the same places, and its power agrees with the link
+	var e exportResult
+	problem := c.call("export", map[string]any{"format": "tif", "cover": map[string]any{"clientHeight": q.ClientHeight,
+		"sectors": []sectorSite{{Site: q.Site, Height: q.Height, Radius: q.Radius, GHz: q.GHz, Sector: sector{antenna: typicalAntennas()[0]}}}, "window": [4]float64{b.MinE + 4100, b.MinN + 6000, b.MinE + 4700, b.MinN + 6400}, "step": 2.5}}, &e)
+	if problem != "" || e.Size < 4*w*h || e.Size > 4*w*h+1000 {
+		t.Error(problem, e.Size, 4*w*h)
+	}
+
+	wide := []sectorSite{{Site: q.Site, Height: 20, Radius: 5000, GHz: 6, Sector: sector{antenna: typicalAntennas()[0]}}}
+	if e := c.call("export", map[string]any{"format": "csv", "cover": map[string]any{"clientHeight": 5, "step": 1, "sectors": wide}}, &e); !strings.Contains(e, "smallest resolution for this area is 4.5 m") {
+		t.Error(e)
+	}
+
+	// an export can stop
+	c.c.Write(t.Context(), websocket.MessageText, []byte(`{"id":900,"method":"export","params":{"format":"tif","cover":`+string(must(json.Marshal(map[string]any{"clientHeight": 5, "step": 5, "sectors": wide})))+`}}`))
+	c.c.Write(t.Context(), websocket.MessageText, []byte(`{"id":901,"method":"cancel","params":900}`))
+	c.wait(func(kind websocket.MessageType, m []byte) bool {
+		var x answer
+		json.Unmarshal(m, &x)
+		if kind == websocket.MessageText && x.ID == 900 && !strings.Contains(string(m), `"event"`) {
+			if x.Error != "canceled" {
+				t.Error(string(m))
+			}
+			return true
+		}
+		return false
+	})
+	var g climateGrid
+	if e := c.call("climate", nil, &g); e != "" || len(g.Fields) != 3 || g.Fields[0].Values[0] != 27 || math.Abs(g.Fields[1].Values[0]-1.331) > .001 {
+		t.Error(e, len(g.Fields))
+	}
+}
+
+func must[T any](v T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return v
+}
+
+func checkXML(t *testing.T, b []byte) {
+	t.Helper()
+	d := xml.NewDecoder(bytes.NewReader(b))
+	for {
+		if _, err := d.Token(); err == io.EOF {
+			return
+		} else if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestFiles(t *testing.T) {
+	_, address := start(t)
+	get := func(path, tag string) (*http.Response, []byte) {
+		t.Helper()
+		q, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+address+path, nil)
+		q.Header.Set("If-None-Match", tag)
+		r, err := http.DefaultClient.Do(q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Body.Close()
+		b, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r, b
+	}
+	r, b := get("/", "")
+	if r.StatusCode != 200 || !bytes.Contains(b, []byte("/assets/index-")) || r.Header.Get("Content-Security-Policy") == "" {
+		t.Error("the page is not complete; run npm run build in web/ui")
+	}
+	if r, _ := get("/", r.Header.Get("ETag")); r.StatusCode != http.StatusNotModified {
+		t.Error(r.Status)
+	}
+	for _, p := range []string{"/nothing", "/../server.go", "/dist/index.html"} {
+		if r, _ := get(p, ""); r.StatusCode != http.StatusNotFound {
+			t.Error(p, r.Status)
+		}
+	}
+	_, b = get("/places.json", "")
+	var l []place
+	if err := json.Unmarshal(b, &l); err != nil {
+		t.Fatal(err)
+	}
+	count := map[string]int{}
+	for _, p := range l {
+		count[p.Kind]++
+		if p.Name == "Gostynin" && p.Kind == "city" && (p.E < 529000 || p.E > 535000 || p.N < 503000 || p.N > 509000) {
+			t.Error("Gostynin is at", p.E, p.N)
+		}
+	}
+	if count["voivodeship"] != 16 || count["city"] < 1000 || count["county"] != 314 {
+		t.Error(count)
+	}
+}
+
+func TestClip(t *testing.T) {
+	b := ridgeline.Bounds{MaxE: 10, MaxN: 10}
+	p, q, ok := clip(ridgeline.Point{E: -5, N: 5}, ridgeline.Point{E: 15, N: 5}, b)
+	if !ok || p.E != 0 || q.E != 10 {
+		t.Error(p, q, ok)
+	}
+	if _, _, ok := clip(ridgeline.Point{E: -5, N: 5}, ridgeline.Point{E: 5, N: 25}, b); ok {
+		t.Error("a line outside the box")
+	}
+}
+
+// A file with many sectors has the best sector for each place.
+func TestPlan(t *testing.T) {
+	_, address := start(t)
+	c := connect(t, address)
+	b := testTile.Bounds()
+	a := typicalAntennas()[1]
+	mast, other := position{b.MinE + 3000, b.MinN + 6000}, position{b.MinE + 4207.3, b.MinN + 6411.9} // not a number of steps apart
+	list := []sectorSite{
+		{"North", mast, 30, 1500, 5.8, "v", -75, sector{Azimuth: 0, Tilt: 2, antenna: a}, 17, 23, 1},
+		{"South, \"low\"", mast, 30, 1500, 5.8, "v", -80, sector{Azimuth: 180, Tilt: 2, antenna: a}, 17, 20, 1},
+		{"Other", other, 25, 1200, 2.4, "h", -78, sector{Azimuth: 270, Tilt: 2, antenna: a}, 15, 23, 1},
+	}
+	const clientPower, clientGain = 20., 18.
+	cover := map[string]any{"clientHeight": 8, "step": 25, "sectors": list, "clientGain": clientGain, "clientPower": clientPower}
+	var e exportResult
+	if p := c.call("export", map[string]any{"format": "csv", "cover": cover}, &e); p != "" {
+		t.Fatal(p)
+	}
+	r, err := http.Get("http://" + address + e.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Body.Close()
+	rows, err := csv.NewReader(r.Body).ReadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen, clear := map[string]int{}, 0
+	for i := 1; i < len(rows); i += len(rows) / 60 {
+		row := rows[i]
+		f := func(k int) float64 { v, _ := strconv.ParseFloat(row[k], 64); return v }
+		p := ridgeline.FromLatLon(f(0), f(1))
+		at := position{math.Round((p.E-mast[0])/25)*25 + mast[0], math.Round((p.N-mast[1])/25)*25 + mast[1]}
+		margins := map[string]float64{}
+		best, second := math.Inf(-1), math.Inf(-1)
+		for _, s := range list {
+			if d := math.Hypot(at[0]-s.Site[0], at[1]-s.Site[1]); d > s.Radius || d < 30 {
+				continue
+			}
+			var v linkResult
+			q := linkQuery{A: station{s.Site, s.Height, s.Gain, s.Power, s.Loss}, B: station{at, 8, clientGain, clientPower, 0}, GHz: s.GHz, Polarization: s.Polarization, MHz: 1, SNR: 0, Sector: &s.Sector}
+			if p := c.call("link", q, &v); p != "" {
+				t.Fatal(p)
+			}
+			m := math.Min(v.Received-s.Threshold, v.Up-s.Threshold)
+			margins[s.Name] = m
+			if m > best {
+				best, second = m, best
+			} else {
+				second = math.Max(second, m)
+			}
+		}
+		if len(margins) == 0 {
+			continue
+		}
+		seen[row[4]]++
+		m, ok := margins[row[4]]
+		if !ok {
+			t.Errorf("%v has the sector %q, which does not reach it", at, row[4])
+		}
+		if best-second > 8 {
+			clear++
+			if m != best {
+				t.Errorf("%v has the sector %q, not the best one: %v", at, row[4], margins)
+			}
+		}
+		// the places of the other mast are mixed from four places
+		if row[4] != "Other" && math.Abs(m-f(3)) > 1 {
+			t.Errorf("%v: the margin of the link is %.1f dB, in the file %.1f dB", at, m, f(3))
+		}
+	}
+	if len(seen) != 3 || clear < 15 {
+		t.Error("the places are not varied enough:", seen, clear)
+	}
+	cover["sectors"] = []sectorSite{}
+	if p := c.call("export", map[string]any{"format": "csv", "cover": cover}, &e); !strings.Contains(p, "1 to 100 sectors") {
+		t.Error(p)
+	}
+}

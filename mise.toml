@@ -1,0 +1,65 @@
+# "mise install" gets the tools, and "mise tasks" shows the commands.
+[tools]
+go = "1.27"
+node = "24"
+"go:honnef.co/go/tools/cmd/staticcheck" = "0.8.2"
+"go:github.com/goreleaser/nfpm/v2/cmd/nfpm" = "2.49.2"
+
+[tasks.ui]
+description = "Build the frontend into web/dist"
+dir = "web/ui"
+run = ["npm ci", "npm run build"]
+
+[tasks.build]
+description = "Build the program, with the frontend in it"
+depends = ["ui"]
+run = "go build -o clearhop ./cmd/clearhop"
+
+[tasks.web]
+description = "Run the server from the source"
+run = "go run ./cmd/clearhop web"
+
+[tasks.dev]
+description = "Run the frontend with live changes. It needs \"mise run web\" in a second terminal"
+dir = "web/ui"
+run = ["npm ci", "npm run dev"]
+
+[tasks.lint]
+description = "Check the format and the code"
+run = ["test -z \"$(gofmt -l area cmd gugik itu link propagation remote ridgeline web/*.go)\"", "go vet ./...", "staticcheck ./..."]
+
+[tasks."test:go"]
+description = "Test the Go packages"
+run = "go test -timeout 40m ./..."
+
+[tasks."test:ui"]
+description = "Test the frontend"
+dir = "web/ui"
+run = ["npm ci", "npm test", "npx tsc --noEmit"]
+
+[tasks.test]
+description = "Run all usual tests"
+depends = ["lint", "test:go", "test:ui"]
+
+[tasks."test:race"]
+description = "Look for data races. This is slow"
+run = "go test -race -timeout 60m -p 1 ./gugik ./link ./remote ./ridgeline ./ridgeline/view ./web"
+
+[tasks.notices]
+description = "Write the licences of all libraries. Run it after a change of the libraries"
+depends = ["ui"]
+run = "go run ./packaging/notices > packaging/THIRD_PARTY.txt"
+
+[tasks.package]
+description = "Build the Debian packages into dist. Set VERSION for another version"
+depends = ["ui"]
+env = { CGO_ENABLED = "0" }
+run = '''
+set -e
+export VERSION="${VERSION:-0.0.0}"
+for ARCH in amd64 arm64; do
+  export ARCH
+  GOOS=linux GOARCH=$ARCH go build -trimpath -ldflags "-s -w -X main.version=$VERSION" -o "dist/linux_$ARCH/clearhop" ./cmd/clearhop
+  nfpm package -f packaging/nfpm.yaml -p deb -t "dist/clearhop_${VERSION}_$ARCH.deb"
+done
+'''

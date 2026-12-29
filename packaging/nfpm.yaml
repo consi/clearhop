@@ -1,0 +1,29 @@
+name: clearhop
+arch: ${ARCH}
+version: ${VERSION}
+section: hamradio
+maintainer: Marek Wajdzik <wajdzik.m@gmail.com>
+description: |
+  RF planner for Poland
+  Links and coverage from 30 MHz to 100 GHz on the elevation data of GUGiK.
+homepage: https://github.com/consi/clearhop
+license: MIT
+depends: [adduser, ca-certificates]
+contents:
+  - src: dist/linux_${ARCH}/clearhop
+    dst: /usr/bin/clearhop
+    expand: true
+    file_info: {mode: 0755}
+  - src: packaging/clearhop.service
+    dst: /usr/lib/systemd/system/clearhop.service
+  - src: packaging/clearhop.default
+    dst: /etc/default/clearhop
+    type: config|noreplace
+  - src: LICENSE
+    dst: /usr/share/doc/clearhop/copyright
+  - src: packaging/THIRD_PARTY.txt
+    dst: /usr/share/doc/clearhop/THIRD_PARTY.txt
+scripts:
+  postinstall: packaging/postinstall.sh
+  preremove: packaging/preremove.sh
+  postremove: packaging/postremove.sh

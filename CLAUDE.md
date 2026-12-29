@@ -1,0 +1,99 @@
+# clearhop
+
+RF planner for Poland: links and sector coverage from 30 MHz to 100 GHz, on open elevation data. One Go module, `github.com/consi/clearhop`, and one program with two commands: `doctor` for the data and `web` for everything else. README.md is for users. This file is for work on the code.
+
+## Commands
+
+`mise install` gets the tools. `mise tasks` shows all commands.
+
+| Command | Use |
+|---|---|
+| `mise run build` | Frontend and program |
+| `mise run test` | Lint, Go tests, frontend tests. Run it before each commit |
+| `mise run test:race` | Data races. It is slow, so set `RIDGELINE_TEST_STORE` |
+| `mise run web`, `mise run dev` | Server from the source, and the frontend with live changes |
+| `mise run notices` | Licences of the libraries. Run it after a change of the libraries, because the release examines the file |
+| `mise run package` | Debian packages in `dist` |
+
+- `RIDGELINE_TEST_STORE=DIR` keeps the test tiles in DIR, because the encoder is slow with `-race`.
+- Fuzz targets are in all packages that read files: `go test -run xxx -fuzz FuzzParsePattern -fuzztime 30s ./link`.
+- The tests use small servers and synthetic data, so they need no network.
+- To update the boundaries: `go run ./ridgeline/internal/packborders A05.shp ridgeline/poland/borders.lpb`. The comment in that file has the address of the source.
+
+## Packages
+
+| Package | Contents |
+|---|---|
+| `ridgeline` | Storage format: tiles, boundaries, climate, export files. [FORMAT.md](ridgeline/FORMAT.md) |
+| `ridgeline/view` | Rasters for the screen. [FORMAT.md](ridgeline/view/FORMAT.md) |
+| `propagation` | ITU-R formulas |
+| `link` | Link budget, antennas, coverage |
+| `area` | Names of areas and points |
+| `gugik`, `itu`, `remote` | Download and conversion of the elevation data and the ITU maps |
+| `web` | Server, and the frontend in `web/ui`. [PROTOCOL.md](web/PROTOCOL.md) |
+| `cmd/clearhop` | The program |
+
+## Rules
+
+- English only, in code, comments, output and documents. Write comments and documents in the style of ASD-STE100: short sentences, simple words, active voice.
+- Priorities: small data on disk, fast calculations, little RAM. The data is downloaded one time and used offline.
+- `ridgeline` is a library of its own. It must not import or mention other packages of this module. Use GIS terms for the parts of the format.
+- `propagation` has only mathematics: no files, no state. Each function names its recommendation.
+- Do not repeat a constant or a formula in two packages.
+- Do not put the ITU maps, or files made from them, into the repository or the program. Users get them with `doctor climate`. An export file has them, because the user decides about its publication. Boundaries (PRG) are open data, so they are in the program.
+
+## Format
+
+- Version 1 is frozen. `ridgeline/testdata/v1.lpb` and `v1.sum` are the reference; never change them.
+- New data goes into a new optional section (lower-case tag). A change that old readers cannot ignore needs a new critical section (upper-case tag). Change FORMAT.md in the same step.
+- The tests check two guarantees: the decoded surface is never lower than the source surface, and the terrain error is never larger than the limit of the block.
+- Heights are EVRF2007, positions are EPSG:2180.
+
+## Data
+
+- Sources, best first: lidar in EVRF2007, lidar in KRON86 with the official geoid correction, Copernicus GLO-30. GLO-30 is only for the margin of 15 km outside the border. Terrain and surface of a cell always come from the same survey.
+- The catalog records what the user wants and what is on disk. `Catalog.Jobs` is the difference, so an interrupted installation continues.
+- Each tile is compared with its source raster, then it replaces the old file in one step. So `doctor` can work while the server runs. The server finds the changes without a restart.
+- Export files (`.rlef`) are in chapter 12 of FORMAT.md. Never use a part before its checksum is correct, and decode each tile completely before it goes into the store.
+- An imported area has tiles but no sheets in the catalog (`AreaEntry.Import`). `Catalog.Jobs` must keep its blocks when other areas change the same tile.
+- The GUGiK server gives approximately 1 to 2 MB/s in total, with any number of connections.
+
+## Map
+
+- `ridgeline/view` makes tiles of 256 x 256 cells at 11 levels (1 m to 1024 m). Levels 0 to 3 come from the blocks, level 4 from packs, and levels 5 to 10 from overviews. Packs and overviews are in `DATA/overview`. The server makes them in the background, and they can be deleted.
+- `codec.go` and `web/ui/src/map/codec.ts` must stay equal. After a change of the codec run `go test ./ridgeline/view -vectors` and `npm test`. After a change of the limits or the codec, change the last byte of `packMagic` and `overviewMagic`.
+- All traffic that depends on the view goes over one WebSocket. Only the download of a ready export file is an HTTP request (`/files/`).
+- The main thread of the browser only draws, and a frame must stay below 8 ms. Network and IndexedDB are in `net.worker.ts`, decoding is in `decode.worker.ts`.
+- IndexedDB keeps encoded tiles with the version of the data as key. Settings and plans are in `localStorage`, because many users can share a server.
+- The frontend is SolidJS with its own WebGL 2 renderer, because the data is in EPSG:2180 and map libraries need Web Mercator.
+- `web/dist` is the build of `web/ui`. It is in the repository and in the program (`go:embed`), so `go install` needs no Node. Build it again after each change in `web/ui`.
+
+## Calculations
+
+- Trees: the loss is the smaller one of two ways. Over the trees: diffraction with the trees as obstacles. Through the trees: diffraction without them, plus P.833 for the length of the path in the crowns. Without land cover, all obstacles are solid.
+- The sea is found from water at sea level. Coastal zones know only the coast on the path.
+- All antennas become a `link.Pattern`. In it, vertical angles are positive downward, as in MSI files. NSMA files are positive upward. An MSI gain without a unit is in dBd.
+
+## Coverage
+
+- The server sends only the path loss and the elevation for isotropic antennas (`web/cover.go`). The browser adds the antenna, power and threshold in a shader, so a turn of the antenna needs no calculation.
+- A plan has many sectors. `Coverage` has one `Grid` for each different path loss, and sectors on the same mast share it. The shader keeps the largest margin of all sectors (`gl.MAX`) and then paints the classes. `coverGrid.join` does the same for files, and `TestPlan` compares it with links.
+- Drafts (`off`) keep their grids in the browser, but nothing else uses them.
+- The formula for azimuth, tilt and skew is in `link.Mounted` and in `map/coverage.ts` (shader and `shares`). Change all of them together. The colours of the classes are in `coverage.ts` and `export.go`. `TestSector` compares the map, the export and `link.Evaluate`.
+- The profile of each path has 800 samples for the usual map, 2000 for a detail map (after a zoom) and 3000 for a file. If they would be 4 m apart or more, the profile comes from sketches (`ridgeline/sketch.go`) with a sample each 4 m. Do not use larger distances: they miss obstacles, and the result is up to 4 dB too good.
+- Grids with a different number of samples must not mix, because the errors are different. The steps of detail maps are the usual step divided by 2, 4, 8 and so on, so the server uses places again.
+- Rooms in `web.Server` limit the calculations at the same time. The first coarse map has its own room, so it does not wait for the long calculations of other users. A call that waits sends the progress -1.
+
+## Release
+
+A tag `vX.Y.Z` starts `.github/workflows/release.yml`: programs for Linux and macOS, Debian packages, a Docker image on ghcr.io and the release. The version goes into `main.version`, and from there to the command line, the server and the About window. The Debian package runs the server as the user `clearhop` with the data in `/var/lib/clearhop`.
+
+## Known limits
+
+- P.2001 has no reference program in the tests, only limits, trends and a comparison with P.1812. P.1812 agrees with Py1812 to 0.02 dB.
+- P.833 has no data above 30 GHz, and its limit for a site in the woods comes from 0.1 to 2.1 GHz.
+- P.530 multipath uses the method for quick planning, because the roughness map is not installed.
+- Coverage calculates with isotropic antennas and adds the pattern later. P.2001 uses the antenna gains for troposcatter, so its coverage is an approximation there.
+- GLO-30 is a surface model, so the margin outside the border has trees and buildings in the terrain height. It is also too low at sharp peaks: 30 to 50 m in the Tatra Mountains.
+- Coverage does not calculate interference between sectors.
+- Power lines and other thin objects are not in the data.

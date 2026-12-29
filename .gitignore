@@ -1,0 +1,19 @@
+# map data and files of users
+/data/
+*.rlef
+*.part
+.tmp-*
+
+# build output (web/dist is part of the program, so it stays)
+/dist/
+/clearhop
+/clearhop.exe
+*.test
+*.out
+node_modules/
+
+# tools and systems
+.idea/
+.vscode/
+.DS_Store
+.env*

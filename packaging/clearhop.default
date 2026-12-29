@@ -1,0 +1,2 @@
+# Address of the server. ":8080" opens it for other computers. There are no passwords.
+CLEARHOP_LISTEN=127.0.0.1:8080

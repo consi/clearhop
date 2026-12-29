@@ -1,0 +1,87 @@
+# A tag vX.Y.Z makes the release X.Y.Z. A manual run makes the same files, but it publishes nothing.
+name: release
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: 0
+      IMAGE: ghcr.io/consi/clearhop
+      PUBLISH: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5 # Go, Node and the tools of mise.toml
+      - name: Version
+        run: |
+          if [ "$PUBLISH" = true ]; then echo "VERSION=${GITHUB_REF_NAME#v}"; else echo "VERSION=0.0.0"; fi >> "$GITHUB_ENV"
+
+      - name: Test
+        run: mise run test
+
+      - name: Licences of the libraries
+        run: mise run notices && git diff --exit-code packaging/THIRD_PARTY.txt
+
+      - name: Debian packages
+        run: mise run package
+
+      - name: Programs
+        run: |
+          for t in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            name=${t%/*}_${t#*/}
+            GOOS=${t%/*} GOARCH=${t#*/} go build -trimpath -ldflags "-s -w -X main.version=$VERSION" -o "dist/$name/clearhop" ./cmd/clearhop
+            tar -C "dist/$name" -czf "dist/clearhop_${VERSION}_$name.tar.gz" clearhop -C "$PWD" LICENSE README.md -C packaging THIRD_PARTY.txt
+          done
+
+      - name: Checksums
+        run: cd dist && sha256sum -- *.tar.gz *.deb > checksums.txt && cat checksums.txt
+
+      - name: Try the package
+        run: |
+          sudo apt-get install -y "./dist/clearhop_${VERSION}_amd64.deb"
+          clearhop --version | grep -F "$VERSION"
+          test "$(sudo -iu clearhop printenv CLEARHOP_DATA)" = /var/lib/clearhop
+          sudo -iu clearhop clearhop doctor areas gostyn
+          curl -fsS --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:8080/ | grep -i clearhop
+          sudo apt-get purge -y clearhop
+
+      - uses: docker/setup-buildx-action@v4
+      - if: env.PUBLISH == 'true'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Docker image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          build-args: VERSION=${{ env.VERSION }}
+          push: ${{ env.PUBLISH == 'true' }}
+          tags: |
+            ${{ env.IMAGE }}:${{ env.VERSION }}
+            ${{ env.IMAGE }}:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/consi/clearhop
+            org.opencontainers.image.licenses=MIT
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: clearhop
+          path: |
+            dist/*.tar.gz
+            dist/*.deb
+            dist/checksums.txt
+      - name: Release
+        if: env.PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.deb dist/checksums.txt --title "$VERSION" --generate-notes

@@ -1,0 +1,645 @@
+import { batch, createEffect, createMemo, createSignal, For, on, Show, untrack } from 'solid-js';
+import { createStore } from 'solid-js/store';
+import { classes, type Antenna, type SectorView } from '../map/coverage.ts';
+import type { MapView } from '../map/map.ts';
+import type { Point, SectorMarks } from '../map/overlay.ts';
+import { Choice, download, Export, Field } from './Fields.tsx';
+import { Frame } from './Frame.tsx';
+import { modulations, noises, verdict, type Noise, type Result } from './link.ts';
+import { recall, remember } from './store.ts';
+import { begin } from './tasks.ts';
+
+/** An antenna as the server sends it. The cuts are text, so they can go back in a query. */
+interface Wire { name: string; peak: number; width: number; elevation: number; h: string; v: string }
+
+const usual = {
+  height: 30, ghz: 5.8, power: 23, gain: 17, azimuth: 0, tilt: 2, skew: 0, radius: 5, clientHeight: 10, clientGain: 20, clientPower: 20, clientLoss: 0,
+  mhz: 40, snr: 20, loss: 1, polarization: 'v' as 'v' | 'h', noise: 'rural' as Noise, model: 'budget' as 'budget' | 'p1812' | 'p2001', time: 50, opacity: 0.55, antenna: 'Sector 90°',
+  fileStep: 5, fileArea: 'circle' as 'circle' | 'view',
+};
+interface Client { id: string; name: string; at: Point; height: number; gain: number; power: number; loss: number; /** the sector that the user selected; without it, the best one */ sector?: string }
+/** The values of one sector. The other values in the settings are the same for all sectors. */
+interface Values { height: number; radius: number; antenna: string; azimuth: number; tilt: number; skew: number; gain: number; power: number; loss: number; ghz: number; mhz: number; snr: number; polarization: 'v' | 'h' }
+interface Sector extends Values { id: string; name: string; site: Point; /** a draft: it stays in the plan, but the calculations ignore it */ off: boolean }
+interface Answer { result?: Result; error?: string; /** the sector of the client */ sector?: string; query?: string; /** the margin with each sector near the client */ options: [string, number][] }
+
+const bytes = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+const one = (p: Point): Point => [Math.round(p[0] * 10) / 10, Math.round(p[1] * 10) / 10];
+const same = (a: Point, b: Point) => a[0] === b[0] && a[1] === b[1];
+const far = (a: Point, b: Point) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+const number = (l: { name: string }[]) => 1 + Math.max(0, ...l.map((x) => +x.name || 0));
+const sentence = (t: string) => `${t.charAt(0).toUpperCase()}${t.slice(1)}.`;
+
+/** createSector has the state of the coverage planner. It lives as long as the page. */
+export function createSector(map: () => MapView | undefined, online: () => boolean, version: () => string) {
+  const [set, setSet] = createStore({ ...usual, ...recall('sector', {}) });
+  const values = (v: Values): Values => ({ height: v.height, radius: v.radius, antenna: v.antenna, azimuth: v.azimuth, tilt: v.tilt, skew: v.skew, gain: v.gain, power: v.power, loss: v.loss, ghz: v.ghz, mhz: v.mhz, snr: v.snr, polarization: v.polarization });
+  // the first version had only one site
+  const old = recall<{ site?: Point; sectors?: Sector[]; clients: Client[] }>('sector.plan', { clients: [] });
+  const typicalClient = () => ({ height: set.clientHeight, gain: set.clientGain, power: set.clientPower, loss: set.clientLoss });
+  // a store, so a change of one value keeps the row and the focus
+  const [plan, setPlan] = createStore({
+    sectors: (old.sectors ?? (old.site ? [{ id: 's1', name: '1', site: old.site, off: false } as Sector] : [])).map((s) => ({ ...untrack(() => values(set)), ...s })),
+    clients: old.clients.map((c) => ({ ...untrack(typicalClient), ...c })),
+  });
+  const clients = () => plan.clients, sectors = () => plan.sectors;
+  const active = () => plan.sectors.filter((s) => !s.off);
+  const [open, setOpen] = createSignal(false);
+  const [chosen, choosePlace] = createSignal<string | undefined>(plan.sectors[0]?.id);
+  const current = () => plan.sectors.find((s) => s.id === chosen()) ?? plan.sectors[0];
+  /** the values in the form: of the selected sector, or for the first one */
+  const now = (): Values => current() ?? set;
+  const [results, setResults] = createStore<Record<string, Answer | undefined>>({});
+  const [selected, setSelected] = createSignal<string>();
+  const [adding, setAdding] = createSignal<'client' | 'sector'>();
+  const [error, setError] = createSignal('');
+  const [busy, setBusy] = createSignal(false);
+  const [thresholds, setThresholds] = createStore<Record<string, number>>({}); // for each map of the path loss
+  const [shares, setShares] = createSignal<{ parts: number[]; area: number }>();
+  const [typical, setTypical] = createSignal<Wire[]>([]);
+  const custom0 = recall<{ a?: Wire; list?: Wire[] }>('sector.antenna', {});
+  const [custom, setCustom] = createSignal<Wire[]>(custom0.list ?? (custom0.a ? [custom0.a] : []));
+  const antennas = createMemo(() => [...typical(), ...custom()].map((w) => ({ wire: w, antenna: { ...w, h: bytes(w.h), v: bytes(w.v) } as Antenna })));
+  const antennaOf = (name: string) => antennas().find((a) => a.wire.name === name) ?? antennas()[1];
+  const threshold = (s: Sector) => (thresholds[keyOf(s)] ?? thresholds.last ?? 0) + 10 * Math.log10(s.mhz) + s.snr;
+  let moving = false;
+
+  createEffect(() => {
+    remember('sector', set);
+    remember('sector.plan', { sectors: sectors(), clients: clients() });
+  });
+  createEffect(() => remember('sector.antenna', { list: custom() }));
+
+  createEffect(on([open, online], () => open() && online() && load()));
+  async function load() {
+    const m = map();
+    if (!m || typical().length) return;
+    try {
+      setTypical(await m.call<Wire[]>('antennas', {}));
+    } catch (e) {
+      setError(sentence((e as Error).message));
+    }
+  }
+  function start() {
+    setError('');
+    setOpen(true);
+  }
+  function close() {
+    batch(() => {
+      setOpen(false);
+      setBusy(false);
+      setAdding(undefined);
+      setSelected(undefined);
+      setShares(undefined);
+    });
+    run++;
+    clearTimeout(still);
+    looking++;
+    running = undefined;
+    made.clear();
+    map()?.clearCover();
+  }
+
+  // ---- the path loss: only the place, the heights, the frequency and the model need a new calculation
+
+  const query = (s: Sector) => ({
+    site: one(s.site), height: s.height, clientHeight: set.clientHeight, radius: s.radius * 1000, ghz: s.ghz, polarization: s.polarization, noise: set.noise, model: set.model, time: set.time,
+  });
+  /** keyOf names the path loss of a sector. Sectors with the same key need only one calculation. */
+  const keyOf = (s: Sector) => JSON.stringify(query(s));
+  /** groups returns one sector for each key, the selected one first. */
+  function groups(): [string, Sector][] {
+    const o = new Map<string, Sector>(), c = current();
+    for (const s of c && !c.off ? [c, ...active()] : active()) if (!o.has(keyOf(s))) o.set(keyOf(s), s);
+    return [...o];
+  }
+  const keys = createMemo(() => groups().map(([k]) => k).sort().join('\n'));
+  // the finished maps and the distance between their places in m; 0 = only the coarse map, or an error
+  const made = new Map<string, number>();
+  let madeFor = '', timer = 0, last = 0, run = 0, running: { key: string; quick: boolean } | undefined;
+  const [speed, setSpeed] = createSignal(30000); // places in a second for a file, from the last map
+
+  /** work calculates the missing maps, one after the other, because each one uses all processors of the server. */
+  async function work(quick: boolean) {
+    const m = map();
+    if (!m) return;
+    // Drafts keep their maps, so they are back at once.
+    const list = sectors().map((s) => ({ id: s.id, key: keyOf(s) }));
+    m.keepCover(list);
+    for (const k of made.keys()) if (!list.some((s) => s.key === k)) made.delete(k);
+    const missing = () => groups().find(([k]) => (quick ? !made.has(k) : !made.get(k)));
+    if (running && running.quick === quick && groups().some(([k]) => k === running!.key)) return; // it goes on with the others
+    const mine = ++run, failed = new Set<string>();
+    if (!missing()) {
+      if (running) m.tell('stop');
+      running = undefined;
+      setBusy(false);
+      measure();
+      look();
+      return;
+    }
+    looking++; // a new map ends the detail map
+    setError('');
+    setBusy(true);
+    for (let next = missing(); next; next = groups().find(([k]) => !failed.has(k) && (quick ? !made.has(k) : !made.get(k)))) {
+      const [key, s] = next, name = sectors().length > 1 ? `Coverage of sector ${s.name}` : 'Coverage map';
+      last = performance.now();
+      running = { key, quick };
+      const task = quick ? undefined : begin(name);
+      try {
+        const r = await m.cover<{ step: number; seconds: number }>(key, { ...query(s), quick }, (done) => task?.progress(done));
+        if (mine !== run) return;
+        made.set(key, quick ? 0 : r.step);
+        if (!quick && r.seconds > 0.2) setSpeed(120000 / r.seconds); // 200000 places, but the profiles of a file are finer
+        measure();
+      } catch (e) {
+        if (mine !== run) return; // a newer calculation is on its way
+        failed.add(key);
+        setError(sentence(`${sectors().length > 1 ? `sector ${s.name}: ` : ''}${(e as Error).message}`));
+        if (!online()) break;
+      } finally {
+        task?.end();
+      }
+    }
+    running = undefined;
+    setBusy(false);
+    if (!quick) look();
+  }
+  createEffect(on(() => [open(), online(), version(), keys(), active().length], () => {
+    clearTimeout(timer);
+    if (madeFor !== `${online()} ${version()}`) {
+      made.clear();
+      madeFor = `${online()} ${version()}`;
+      run++;
+      running = undefined;
+    }
+    if (!open() || !online()) return;
+    if (!active().length) setShares(undefined);
+    if (moving && performance.now() - last > 130) work(true);
+    timer = window.setTimeout(() => work(moving), moving ? 130 : 220);
+  }));
+
+  // ---- more places for the part of the map on the screen
+
+  let still = 0, looking = 0;
+  /** look calculates finer maps when the view does not move any more. */
+  function look() {
+    clearTimeout(still);
+    if (open() && online() && !running) still = window.setTimeout(detail, 280);
+  }
+  async function detail() {
+    const m = map();
+    if (!m || !open() || running) return;
+    const [w, s, e, n] = m.window(), mine = ++looking;
+    const list = groups().flatMap(([key, q]) => {
+      const r = q.radius * 1000, box = [Math.max(w, q.site[0] - r), Math.max(s, q.site[1] - r), Math.min(e, q.site[0] + r), Math.min(n, q.site[1] + r)];
+      return made.get(key) && box[2] > box[0] && box[3] > box[1] ? [{ key, q, box }] : [];
+    });
+    // One place for 2.5 pixels, but not so many that the user waits a long time.
+    const want = Math.max(1, 2.5 * m.cam.scale, Math.sqrt(list.reduce((a, { box }) => a + (box[2] - box[0]) * (box[3] - box[1]), 0) / 200000));
+    const todo = list.filter(({ key, box }) => want * 1.42 <= made.get(key)! && !m.coverage.covers(key, box[0], box[1], box[2], box[3], want * 1.42));
+    if (!todo.length) return;
+    const more = 20 * m.cam.scale, task = begin('More detail for this view');
+    try {
+      for (const [i, { key, q, box }] of todo.entries()) {
+        await m.detail(key, { ...query(q), window: [box[0] - more, box[1] - more, box[2] + more, box[3] + more], step: want }, (v) => task.progress(v < 0 ? v : (i + v) / todo.length));
+        if (mine !== looking) return;
+      }
+    } catch (err) {
+      if (mine === looking && (err as Error).message !== 'replaced') setError(sentence((err as Error).message));
+    } finally {
+      task.end();
+    }
+  }
+
+  // ---- the clients: complete link calculations
+
+  let turn = 0, linkTimer = 0;
+  const margins = new Map<string, number>(); // of the last links, so a change of one sector needs only the links with it
+  createEffect(on([version, online], () => margins.clear()));
+  createEffect(on(() => [open(), online(), version(), clients().map((c) => ({ ...c })), active().map((s) => ({ ...s })), antennas(), set.noise, set.model, set.time], () => {
+    clearTimeout(linkTimer);
+    if (open() && online()) linkTimer = window.setTimeout(evaluate, 120);
+  }));
+  async function evaluate() {
+    const mine = ++turn, m = map();
+    if (!m || !antennas().length) return;
+    if (margins.size > 5000) margins.clear();
+    for (const c of clients()) {
+      const reach = (s: Sector) => far(s.site, c.at) - s.radius * 1000;
+      const near = active().sort((a, b) => far(a.site, c.at) - far(b.site, c.at));
+      const list = near.filter((s, i) => s.id === c.sector || i === 0 || reach(s) <= 0).slice(0, 8);
+      const pinned = c.sector ? active().find((s) => s.id === c.sector) : undefined;
+      if (pinned && !list.includes(pinned)) list.push(pinned);
+      if (!list.length || (c.sector && !pinned)) {
+        setResults(c.id, { result: undefined, error: c.sector ? 'Its sector is a draft' : 'No active sector', sector: undefined, query: undefined, options: [] });
+        continue;
+      }
+      try {
+        const full = new Map<string, Result>();
+        const ask = async (q: string) => {
+          const r = await m.call<Result>('link', JSON.parse(q));
+          if (mine === turn) {
+            full.set(q, r);
+            margins.set(q, r.margin);
+          }
+        };
+        const options: { s: Sector; q: string }[] = [];
+        for (const s of list) {
+          const w = antennaOf(s.antenna).wire;
+          const q = JSON.stringify({
+            a: { at: one(s.site), height: s.height, gain: s.gain, power: s.power, loss: s.loss }, b: { at: one(c.at), height: c.height, gain: c.gain, power: c.power, loss: c.loss }, ghz: s.ghz, mhz: s.mhz, snr: s.snr,
+            polarization: s.polarization, noise: set.noise, model: set.model, time: set.time, sector: { azimuth: s.azimuth, tilt: s.tilt, skew: s.skew, h: w.h, v: w.v },
+          });
+          if (!margins.has(q)) await ask(q);
+          if (mine !== turn) return;
+          options.push({ s, q });
+        }
+        const best = pinned ? options.find((o) => o.s.id === pinned.id)! : options.reduce((a, b) => (margins.get(b.q)! > margins.get(a.q)! ? b : a));
+        const before = results[c.id];
+        if (before?.query !== best.q || !before.result) {
+          if (!full.has(best.q)) await ask(best.q);
+          if (mine !== turn) return;
+        }
+        setResults(c.id, { result: full.get(best.q) ?? before!.result, error: undefined, sector: best.s.id, query: best.q, options: options.map((o) => [o.s.id, margins.get(o.q)!]) });
+      } catch (e) {
+        if (mine !== turn) return;
+        setResults(c.id, { result: undefined, error: (e as Error).message, sector: undefined, query: undefined, options: [] });
+      }
+    }
+  }
+
+  // ---- the map
+
+  const views = createMemo((): SectorView[] => (!open() || !antennas().length ? [] : active().map((s) => ({
+    id: s.id, key: keyOf(s), e: one(s.site)[0], n: one(s.site)[1], azimuth: s.azimuth, tilt: s.tilt, skew: s.skew, antenna: antennaOf(s.antenna).antenna, edge: s.id === current()?.id,
+    budget: s.power + s.gain - s.loss - set.clientLoss + set.clientGain - threshold(s) - Math.max(0, s.power - set.clientPower),
+  }))));
+  /** sectorOf returns the sector that a client uses now. */
+  const sectorOf = (client?: string) => {
+    const r = client ? results[client] : undefined;
+    return r && sectors().find((s) => s.id === r.sector);
+  };
+  const siteOf = (client?: string) => sectorOf(client)?.site;
+  const marks = createMemo((): SectorMarks | undefined => (open() ? {
+    sectors: sectors().map((s) => ({ id: s.id, name: s.name, site: s.site, azimuth: s.azimuth, width: antennas().length ? antennaOf(s.antenna).wire.width : 360, radius: s.radius * 1000, selected: s.id === current()?.id, off: s.off })),
+    clients: clients().map((c) => ({ id: c.id, name: c.name, at: c.at, site: siteOf(c.id), selected: c.id === selected(), state: results[c.id]?.result ? verdict(results[c.id]!.result!) : results[c.id]?.error ? 'bad' : 'none' })),
+  } : undefined));
+  let shareTimer = 0;
+  function measure() {
+    if (shareTimer) return;
+    shareTimer = window.setTimeout(() => {
+      shareTimer = 0;
+      const m = map(), v = untrack(views);
+      if (m && open()) setShares(v.length ? m.coverage.shares(v) ?? shares() : undefined);
+    }, 150);
+  }
+  createEffect(on(views, measure));
+
+  function add(site: Point, change: Partial<Values> = {}) {
+    const n = number(sectors()), id = `s${n}`;
+    batch(() => {
+      setPlan('sectors', sectors().length, { ...values(now()), ...change, id, name: String(n), site: [...site], off: false });
+      choosePlace(id);
+      setAdding(undefined);
+    });
+  }
+  /** put changes the selected sector. The next new sector gets the same values. */
+  function put(change: Partial<Values>) {
+    const s = current();
+    batch(() => {
+      if (s) setPlan('sectors', (x) => x.id === s.id, change);
+      setSet(change);
+    });
+  }
+  const toggle = (id: string) => setPlan('sectors', (s) => s.id === id, 'off', (off) => !off);
+
+  return {
+    set, setSet, now, put, open, start, close, sectors, active, current, choosePlace, toggle, clients, results, selected, setSelected, adding, setAdding, error, busy, shares, antennas, views, marks, siteOf, ghzOf: (client?: string) => sectorOf(client)?.ghz ?? set.ghz,
+    antenna: () => (antennas().length ? antennaOf(now().antenna) : undefined),
+    aiming: () => open() && (!sectors().length || !!adding()),
+    rows() {
+      const m = map();
+      if (m) setThresholds(Object.fromEntries([['last', m.coverage.noise], ...active().map((s) => [keyOf(s), m.coverage.noiseOf(keyOf(s))])]));
+      measure();
+    },
+    click(at: Point) {
+      if (!sectors().length || adding() === 'sector') add(at);
+      else if (adding()) {
+        const n = number(clients());
+        batch(() => {
+          setPlan('clients', clients().length, { id: `c${n}`, name: String(n), at: [...at], ...typicalClient() });
+          setSelected(`c${n}`);
+        });
+      }
+    },
+    /** beside adds a sector on the same mast, next to the selected one. */
+    beside() {
+      const s = current(), w = s && antennas().length ? antennaOf(s.antenna).wire.width : 360;
+      if (s) add(s.site, { azimuth: w >= 360 ? s.azimuth : (s.azimuth + Math.max(5, Math.round(w / 5) * 5)) % 360 });
+    },
+    drag(id: string, at: Point, done: boolean) {
+      moving = !done;
+      const s = sectors().find((x) => x.id === id || `turn:${x.id}` === id);
+      if (!s) setPlan('clients', (c) => c.id === id, 'at', [...at]);
+      else if (s.id !== id) {
+        choosePlace(s.id);
+        put({ azimuth: Math.round((Math.atan2(at[0] - s.site[0], at[1] - s.site[1]) * 180) / Math.PI + 360) % 360 });
+      } else {
+        const from: Point = [...s.site];
+        setPlan('sectors', (x) => same(x.site, from), 'site', [...at]); // the mast with all its sectors
+      }
+    },
+    /** pick selects a client or a sector. A second press on a mast goes to its next sector, and on a number it turns the sector off or on. */
+    pick(id: string) {
+      const s = sectors().find((x) => x.id === id || `turn:${x.id}` === id), c = current();
+      if (!s) setSelected(id === selected() ? undefined : id);
+      else if (s.id !== id) s.id === c?.id ? toggle(s.id) : choosePlace(s.id);
+      else {
+        const mast = sectors().filter((x) => same(x.site, s.site)), i = mast.findIndex((x) => x.id === c?.id);
+        choosePlace(mast[(i + 1) % mast.length].id);
+      }
+    },
+    adjust(id: string, change: Partial<Pick<Client, 'height' | 'gain' | 'power' | 'loss' | 'sector'>>) {
+      setPlan('clients', (c) => c.id === id, change);
+    },
+    remove(id: string) {
+      batch(() => {
+        if (selected() === id) setSelected(undefined);
+        setResults(id, undefined!); // the next client can get the same number
+        setPlan('clients', clients().filter((c) => c.id !== id));
+      });
+    },
+    removeSector(id: string) {
+      batch(() => {
+        setPlan('clients', (c) => c.sector === id, 'sector', undefined);
+        setPlan('sectors', sectors().filter((s) => s.id !== id));
+        if (chosen() === id) choosePlace(sectors()[0]?.id);
+      });
+    },
+    choose(name: string) {
+      const a = antennas().find((x) => x.wire.name === name)?.wire;
+      if (a) put({ antenna: name, gain: Math.round(a.peak * 10) / 10 });
+    },
+    async read(f: File) {
+      const a = await map()!.call<Wire>('antenna', { text: await f.text(), name: f.name.replace(/\.\w+$/, '') });
+      if (typical().some((t) => t.name === a.name)) a.name += ' (file)';
+      batch(() => {
+        const used = new Set(sectors().map((s) => s.antenna));
+        setCustom([...custom().filter((x) => x.name !== a.name && used.has(x.name)), a]);
+        put({ antenna: a.name, gain: Math.round(a.peak * 10) / 10 });
+      });
+    },
+    look, speed,
+    /** file counts the places of a file and gives the area for it. */
+    file() {
+      const m = map();
+      if (!m) return { places: 0, window: undefined };
+      const [w, s, e, n] = set.fileArea === 'view' ? m.window() : [-Infinity, -Infinity, Infinity, Infinity];
+      let area = 0;
+      for (const [, q] of groups()) {
+        const r = q.radius * 1000;
+        area += Math.max(0, Math.min(e, q.site[0] + r) - Math.max(w, q.site[0] - r)) * Math.max(0, Math.min(n, q.site[1] + r) - Math.max(s, q.site[1] - r));
+      }
+      return { places: area / set.fileStep ** 2, window: set.fileArea === 'view' ? [w, s, e, n] : undefined };
+    },
+    async export(format: string) {
+      const m = map();
+      if (!m || !active().length || !antennas().length) throw new Error('there is no active sector');
+      await download(m, `Export, ${set.fileStep} m`, {
+        format, cover: {
+          window: this.file().window, step: set.fileStep, clientHeight: set.clientHeight, noise: set.noise, model: set.model, time: set.time,
+          sectors: active().map((s) => {
+            const w = antennaOf(s.antenna).wire;
+            return { name: `Sector ${s.name}`, site: one(s.site), height: s.height, radius: s.radius * 1000, gain: s.gain, power: s.power, loss: s.loss, ghz: s.ghz, polarization: s.polarization, threshold: threshold(s), sector: { azimuth: s.azimuth, tilt: s.tilt, skew: s.skew, name: w.name, h: w.h, v: w.v } };
+          }),
+          clientGain: set.clientGain, clientPower: set.clientPower, clientLoss: set.clientLoss,
+          clients: clients().map((c) => ({ name: `Client ${c.name}`, at: one(c.at), height: c.height, gain: c.gain, power: c.power, loss: c.loss })),
+        },
+      } as { format: string });
+    },
+  };
+}
+
+export type SectorState = ReturnType<typeof createSector>;
+
+/** Cut draws one plane of an antenna: 0 to 30 dB from the edge to the centre. */
+function Cut(p: { name: string; cut: Uint8Array; start: number }) {
+  const path = () => {
+    let d = '';
+    for (let i = 0; i < 360; i += 2) {
+      const r = 27 * Math.max(0, 1 - (p.cut[i] * 0.2) / 30), a = ((i + p.start) * Math.PI) / 180;
+      d += `${i ? 'L' : 'M'}${(30 + r * Math.cos(a)).toFixed(1)} ${(30 + r * Math.sin(a)).toFixed(1)}`;
+    }
+    return `${d}Z`;
+  };
+  return (
+    <figure class="cut">
+      <svg viewBox="0 0 60 60" aria-hidden="true"><circle cx="30" cy="30" r="27" /><circle cx="30" cy="30" r="18" /><circle cx="30" cy="30" r="9" /><path d={path()} /></svg>
+      <figcaption>{p.name}</figcaption>
+    </figure>
+  );
+}
+
+/** amount describes the size of a file and the time for it, if the server has no other work. */
+function amount(places: number, speed: number): string {
+  const s = places / speed, n = places < 1e6 ? `${Math.round(places / 1000)} thousand` : `${(places / 1e6).toFixed(1)} million`;
+  return `${n} places, approximately ${s < 60 ? `${Math.max(1, Math.round(s))} s` : `${Math.round(s / 60)} min`}`;
+}
+
+export function SectorPanel(p: { s: SectorState }) {
+  const s = p.s, set = s.set, put = s.setSet;
+  const [problem, setProblem] = createSignal('');
+  let input!: HTMLInputElement;
+  const signed = (v: number) => `${v > 0 ? '+' : ''}${v.toFixed(1).replace('-', '\u2212')} dB`;
+  const nameOf = (id?: string) => s.sectors().find((x) => x.id === id)?.name;
+  const covered = () => s.shares()?.parts.slice(0, 3).reduce((a, b) => a + b, 0) ?? 0;
+  const read = async (f?: File) => {
+    if (!f) return;
+    setProblem('');
+    try {
+      await s.read(f);
+    } catch (e) {
+      setProblem(sentence((e as Error).message));
+    }
+    input.value = '';
+  };
+  return (
+    <Frame id="sector" name="the coverage planner" class="calculator" label="Coverage planner">
+      {({ grip, fold, folded }) => <>
+        <header>
+          {grip}
+          <h2>Coverage<Show when={folded() && s.shares()}><span class="short">{Math.round(covered() * 100)} %</span></Show></h2>
+          {fold}
+          <button type="button" class="icon" onClick={s.close} aria-label="Close the coverage planner"><svg viewBox="0 0 16 16"><path d="m4 4 8 8m0-8-8 8" /></svg></button>
+        </header>
+        <Show when={!folded()}>
+          <Show when={s.error()}><p class="error" role="alert">{s.error()}</p></Show>
+          <Show when={s.sectors().length} fallback={<p class="prompt"><b>1</b>Select the site of the sector on the map</p>}>
+            <section class="result" classList={{ stale: s.busy() }}>
+              <div class="clients first">
+                <h3>Sectors</h3>
+                <span>
+                  <button type="button" class="quiet" onClick={s.beside}>Same mast</button>
+                  <button type="button" class="quiet" aria-pressed={s.adding() === 'sector'} onClick={() => s.setAdding(s.adding() === 'sector' ? undefined : 'sector')}>{s.adding() === 'sector' ? 'Cancel' : 'New mast'}</button>
+                </span>
+                <Show when={s.adding() === 'sector'}><p class="hint">Press the map for the new mast.</p></Show>
+                <ul>
+                  <For each={s.sectors()}>
+                    {(q) => (
+                      <li aria-current={q.id === s.current()?.id} classList={{ off: q.off }}>
+                        <button type="button" onClick={() => s.choosePlace(q.id)}>
+                          <b data-state={q.off ? undefined : 'sector'}>{q.name}</b>
+                          <span class="wide">{q.antenna}</span><span>{q.azimuth}°, {q.height} m</span>
+                        </button>
+                        <input type="checkbox" checked={!q.off} onChange={() => s.toggle(q.id)} aria-label={`Use sector ${q.name}`} title="Use this sector. Without the mark, it is a draft." />
+                        <button type="button" class="icon" aria-label={`Remove sector ${q.name}`} onClick={() => s.removeSector(q.id)}><svg viewBox="0 0 16 16"><path d="m5 5 6 6m0-6-6 6" /></svg></button>
+                      </li>
+                    )}
+                  </For>
+                </ul>
+              </div>
+              <Show when={s.active().length} fallback={<p class="note">All sectors are drafts. Mark one to calculate its coverage.</p>}>
+              <Show when={s.shares()} fallback={<p class="hint">{s.error() ? '' : 'Calculating'}</p>}>
+                {(v) => (
+                  <>
+                    <div class="shares" role="img" aria-label={`${Math.round(covered() * 100)} percent of the area has a link`}>
+                      <For each={classes}>{(c, i) => <i style={{ width: `${v().parts[i()] * 100}%`, background: c.color }} />}</For>
+                    </div>
+                    <dl class="legend-list">
+                      <For each={classes}>{(c, i) => <div class="row"><dt><i style={{ background: c.color }} />{c.name}</dt><dd>{(v().parts[i()] * 100).toFixed(1)} % <em>{(v().parts[i()] * v().area).toFixed(1)} km²</em></dd></div>}</For>
+                    </dl>
+                    <Show when={v().parts[3] > 0.01}><p class="note">{Math.round(v().parts[3] * 100)} % of the area has no terrain data.</p></Show>
+                  </>
+                )}
+              </Show>
+              <Export formats={[['kmz', 'KMZ'], ['tif', 'GeoTIFF'], ['png', 'PNG with position'], ['csv', 'CSV'], ['map', 'Map picture']]} onExport={(f) => s.export(f)}>
+                <Choice label="Area of the file" value={set.fileArea} options={[['circle', 'All of it'], ['view', 'This view']]} onChange={(v) => put('fileArea', v)} />
+                <Field label="Resolution" unit="m" min={1} max={1000} step={0.5} value={set.fileStep} onChange={(v) => put('fileStep', v)} />
+                <p class="hint">{amount(s.file().places, s.speed())}</p>
+              </Export>
+              </Show>
+              <div class="clients">
+                <h3>Clients</h3>
+                <button type="button" class="quiet" aria-pressed={s.adding() === 'client'} onClick={() => s.setAdding(s.adding() === 'client' ? undefined : 'client')}>{s.adding() === 'client' ? 'Done' : 'Add on the map'}</button>
+                <Show when={s.adding() === 'client'}><p class="hint">Press the map for each client.</p></Show>
+                <ul>
+                  <For each={s.clients()}>
+                    {(c) => {
+                      const r = () => s.results[c.id];
+                      return (
+                        <li aria-current={c.id === s.selected()}>
+                          <button type="button" onClick={() => s.setSelected(c.id === s.selected() ? undefined : c.id)}>
+                            <b data-state={r()?.result ? verdict(r()!.result!) : r()?.error ? 'bad' : undefined}>{c.name}</b>
+                            <Show when={r()?.result} fallback={<span class="hint">{r()?.error ?? 'Calculating'}</span>}>
+                              {(v) => <><span>{v().distance.toFixed(2)} km</span><span>{signed(v().margin)}</span><span>{v().margin < 0 ? 'no link' : `${v().availability.toFixed(2)} %`}</span></>}
+                            </Show>
+                          </button>
+                          <button type="button" class="icon" aria-label={`Remove client ${c.name}`} onClick={() => s.remove(c.id)}><svg viewBox="0 0 16 16"><path d="m5 5 6 6m0-6-6 6" /></svg></button>
+                          <Show when={c.id === s.selected()}>
+                            <Show when={s.sectors().length > 1}>
+                              <label class="field"><span>Sector</span>
+                                <select value={c.sector ?? ''} onChange={(e) => s.adjust(c.id, { sector: e.currentTarget.value || undefined })}>
+                                  <option value="" selected={!c.sector}>Best sector{!c.sector && r()?.sector ? `, now ${nameOf(r()!.sector)}` : ''}</option>
+                                  <For each={s.sectors()}>
+                                    {(q) => {
+                                      const m = () => r()?.options.find(([id]) => id === q.id)?.[1];
+                                      return <option value={q.id} selected={c.sector === q.id}>{`Sector ${q.name}${q.off ? ', draft' : m() !== undefined ? `, ${signed(m()!)}` : ', out of its radius'}`}</option>;
+                                    }}
+                                  </For>
+                                </select>
+                              </label>
+                            </Show>
+                            <div class="pair">
+                              <Field label="Height" unit="m" min={0} max={500} step={1} value={c.height} onChange={(height) => s.adjust(c.id, { height })} />
+                              <Field label="Gain" unit="dBi" min={-20} max={80} step={1} value={c.gain} onChange={(gain) => s.adjust(c.id, { gain })} />
+                              <Field label="Power" unit="dBm" min={-50} max={80} step={1} value={c.power} onChange={(power) => s.adjust(c.id, { power })} />
+                              <Field label="Cable loss" unit="dB" min={0} max={100} step={0.1} value={c.loss} onChange={(loss) => s.adjust(c.id, { loss })} />
+                            </div>
+                            <Show when={r()?.result}>
+                              {(v) => <p class="hint">Client receives {v().received.toFixed(1).replace('-', '\u2212')} dBm, sector {nameOf(r()?.sector)} receives {v().up.toFixed(1).replace('-', '\u2212')} dBm</p>}
+                            </Show>
+                          </Show>
+                        </li>
+                      );
+                    }}
+                  </For>
+                </ul>
+              </div>
+            </section>
+          </Show>
+          <form onSubmit={(e) => e.preventDefault()} onDragOver={(e) => e.preventDefault()} onDrop={(e) => {
+            e.preventDefault();
+            read(e.dataTransfer?.files[0]);
+          }}>
+            <Show when={s.current()}>{(q) => <h3>Sector {q().name}{q().off ? ', draft' : ''}</h3>}</Show>
+            <div class="field">
+              <label for="antenna">Antenna</label>
+              <div class="antenna">
+                <select id="antenna" value={s.antenna()?.wire.name} onChange={(e) => s.choose(e.currentTarget.value)}>
+                  <For each={s.antennas()}>{(a) => <option value={a.wire.name} selected={a.wire.name === s.antenna()?.wire.name}>{a.wire.name}</option>}</For>
+                </select>
+                <button type="button" onClick={() => input.click()}>Load file</button>
+                <input ref={input} type="file" hidden accept=".msi,.pln,.adf,.ant,.txt" onChange={(e) => read(e.currentTarget.files?.[0])} />
+              </div>
+              <Show when={problem()}><p class="bad" role="alert">{problem()}</p></Show>
+            </div>
+            <Show when={s.antenna()}>
+              {(a) => (
+                <div class="cuts">
+                  <Cut name={a().wire.width >= 360 ? 'Horizontal' : `Horizontal ${a().wire.width}°`} cut={a().antenna.h} start={-90} />
+                  <Cut name={`Vertical ${a().wire.elevation}°`} cut={a().antenna.v} start={0} />
+                  <p class="hint">Files of manufacturers: MSI Planet (.msi, .pln) or NSMA, TIA-804 (.adf)</p>
+                </div>
+              )}
+            </Show>
+            <div class="triple">
+              <Field label="Azimuth" unit="°" min={0} max={360} step={1} value={s.now().azimuth} onChange={(azimuth) => s.put({ azimuth })} />
+              <Field label="Tilt down" unit="°" min={-90} max={90} step={0.5} value={s.now().tilt} onChange={(tilt) => s.put({ tilt })} />
+              <Field label="Skew" unit="°" min={-180} max={180} step={1} value={s.now().skew} onChange={(skew) => s.put({ skew })} />
+            </div>
+            <div class="pair">
+              <Field label="Height" unit="m" min={0} max={500} step={1} value={s.now().height} onChange={(height) => s.put({ height })} />
+              <Field label="Gain" unit="dBi" min={-20} max={80} step={0.5} value={s.now().gain} onChange={(gain) => s.put({ gain })} />
+              <Field label="Power" unit="dBm" min={-50} max={80} step={1} value={s.now().power} onChange={(power) => s.put({ power })} />
+              <Field label="Frequency" unit="GHz" min={0.03} max={100} value={s.now().ghz} onChange={(ghz) => s.put({ ghz })} />
+              <Field label="Cable loss" unit="dB" min={0} max={100} step={0.1} value={s.now().loss} onChange={(loss) => s.put({ loss })} />
+              <Field label="Radius" unit="km" min={0.1} max={60} step={0.5} value={s.now().radius} onChange={(radius) => {
+                s.put({ radius });
+                put('fileStep', Math.max(1, Math.round(radius)));
+              }} />
+            </div>
+            <details>
+              <summary>Channel of the sector</summary>
+              <div class="pair">
+                <Field label="Bandwidth" unit="MHz" min={0.001} max={10000} value={s.now().mhz} onChange={(mhz) => s.put({ mhz })} />
+                <Field label="Signal to noise" unit="dB" min={-30} max={60} step={1} value={s.now().snr} onChange={(snr) => s.put({ snr })} />
+              </div>
+              <div class="presets" role="group" aria-label="Modulation">
+                <For each={modulations}>{([name, snr]) => <button type="button" aria-pressed={s.now().snr === snr} onClick={() => s.put({ snr })}>{name}</button>}</For>
+              </div>
+              <Choice label="Polarization" value={s.now().polarization} options={[['v', 'Vertical'], ['h', 'Horizontal']]} onChange={(polarization) => s.put({ polarization })} />
+            </details>
+            <h3>Typical client, for all sectors</h3>
+            <p class="hint">The coverage map and new clients use these values. Select a client in the list to change only that one.</p>
+            <div class="pair">
+              <Field label="Height" unit="m" min={0} max={500} step={1} value={set.clientHeight} onChange={(v) => put('clientHeight', v)} />
+              <Field label="Gain" unit="dBi" min={-20} max={80} step={1} value={set.clientGain} onChange={(v) => put('clientGain', v)} />
+              <Field label="Power" unit="dBm" min={-50} max={80} step={1} value={set.clientPower} onChange={(v) => put('clientPower', v)} />
+              <Field label="Cable loss" unit="dB" min={0} max={100} step={0.1} value={set.clientLoss} onChange={(v) => put('clientLoss', v)} />
+            </div>
+            <details>
+              <summary>Model and display</summary>
+              <Show when={s.sectors().some((q) => q.ghz < 1) || s.now().ghz < 1}><Choice label="Radio noise" value={set.noise} options={noises} onChange={(v) => put('noise', v)} /></Show>
+              <Choice label="Model" value={set.model} options={[['budget', 'P.530'], ['p1812', 'P.1812'], ['p2001', 'P.2001']]} onChange={(v) => put('model', v)} />
+              <Show when={set.model !== 'budget'}>
+                <Field label="Loss not higher for" unit="% of time" min={0.01} max={set.model === 'p1812' ? 50 : 100} value={set.time} onChange={(v) => put('time', v)} />
+              </Show>
+              <label class="strength"><span>Strength of the colours</span><input type="range" min="0.15" max="0.9" step="0.05" value={set.opacity} onInput={(e) => put('opacity', e.currentTarget.valueAsNumber)} /></label>
+            </details>
+          </form>
+        </Show>
+      </>}
+    </Frame>
+  );
+}
