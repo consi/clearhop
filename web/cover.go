@@ -31,6 +31,7 @@ type coverQuery struct {
 	Noise        string   `json:"noise"`
 	Model        string   `json:"model"`
 	Time         float64  `json:"time"`
+	Trees        string   `json:"trees"` // model, solid or none
 	Quick        bool     `json:"quick"` // only the first, coarse map
 }
 
@@ -204,7 +205,7 @@ func (s *Server) prepare(p coverQuery) (tx link.Site, radio link.Radio, area lin
 	if !(p.Height >= 0 && p.Height <= 500 && p.ClientHeight >= 0 && p.ClientHeight <= 500) {
 		return tx, radio, area, errors.New("the antenna heights must be from 0 to 500 m")
 	}
-	if radio, err = s.radio(p.GHz, p.Polarization, p.Noise, p.Model, p.Time); err != nil {
+	if radio, err = s.radio(p.GHz, p.Polarization, p.Noise, p.Model, p.Time, p.Trees); err != nil {
 		return
 	}
 	radio.MHz = 1 // not important for the loss
@@ -348,6 +349,12 @@ func (q *session) turn(ctx context.Context, id int, room chan struct{}) (done fu
 	}
 }
 
+// packers keeps the compressors, because a new one needs 1 MB of memory.
+var packers = sync.Pool{New: func() any {
+	w, _ := flate.NewWriter(nil, 6)
+	return w
+}}
+
 // sendCover sends one map in parts of some rows.
 func (q *session) sendCover(ctx context.Context, id uint32, pass byte, tx link.Site, radio link.Radio, area link.Area, g *lossGrid, progress func(float64)) error {
 	var loss, angle []byte
@@ -368,10 +375,12 @@ func (q *session) sendCover(ctx context.Context, id uint32, pass byte, tx link.S
 			b = le.AppendUint16(b, uint16(v))
 		}
 		z := bytes.NewBuffer(b)
-		w, _ := flate.NewWriter(z, 6)
+		w := packers.Get().(*flate.Writer)
+		w.Reset(z)
 		w.Write(loss)
 		w.Write(angle)
 		w.Close()
+		packers.Put(w)
 		first, rows, loss, angle, last = first+rows, 0, loss[:0], angle[:0], time.Now()
 		progress(float64(first) / float64(g.h))
 		return q.send(ctx, websocket.MessageBinary, z.Bytes())

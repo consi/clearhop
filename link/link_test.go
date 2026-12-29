@@ -202,6 +202,19 @@ func TestWoods(t *testing.T) {
 	if high := eval(ridgeline.ClassForest, 7000, 12000, 80, Radio{GHz: 5.8}); high.Loss.Trees != 0 || high.Loss.Diffraction > .1 {
 		t.Errorf("high above the forest: %+v", high.Loss)
 	}
+	// the trees as solid objects, and without them
+	solid, none := low, low
+	solid.Trees, none.Trees = SolidTrees, NoTrees
+	hard, open := eval(ridgeline.ClassForest, 3700, 4400, 6, solid), eval(ridgeline.ClassForest, 3700, 4400, 6, none)
+	if wall := eval(ridgeline.ClassBuilding, 3700, 4400, 6, low); hard.Loss != wall.Loss || hard.Clearance != belt.Clearance {
+		t.Errorf("solid trees: %+v, buildings: %+v", hard.Loss, wall.Loss)
+	}
+	if open.Loss.Foliage != 0 || open.Loss.Total() >= belt.Loss.Total() || belt.Clearance >= 0 || belt.Bare <= 0 || open.Clearance != belt.Bare {
+		t.Errorf("no trees: %+v, clearance %g; with trees: %+v, clearance %g and %g", open.Loss, open.Clearance, belt.Loss, belt.Clearance, belt.Bare)
+	}
+	if wall := eval(ridgeline.ClassBuilding, 3700, 4400, 6, none); wall.Loss.Diffraction != hard.Loss.Diffraction || wall.Bare != wall.Clearance {
+		t.Errorf("buildings are not trees: %+v", wall.Loss)
+	}
 	for _, m := range []Model{P1812, P2001} {
 		low.Model = m
 		v := eval(ridgeline.ClassForest, 3700, 4400, 6, low)
@@ -329,6 +342,35 @@ func TestShapes(t *testing.T) {
 	} {
 		if g, w := (Mounted{a, x.down, x.skew}).Gain(x.az, x.el), a.Gain(x.sameAz, x.sameEl); math.Abs(g-w) > 1e-6 {
 			t.Errorf("%+v: %g dBi, not %g", x, g, w)
+		}
+	}
+}
+
+func TestTypical(t *testing.T) {
+	names := map[string]bool{}
+	for _, p := range Typical() {
+		if names[p.Name] {
+			t.Error("two antennas have the name", p.Name)
+		}
+		names[p.Name] = true
+		switch p.Name {
+		case "Vertical dipole":
+			// the 3 dB width of a dipole is 78 degrees
+			if g := p.Gain(200, 39); math.Abs(g-(dipole-3)) > .1 || p.Gain(0, 0) != dipole || p.Gain(10, 88) > dipole-20 {
+				t.Error(p.Name, g, p.Gain(10, 88))
+			}
+		case "Isotropic":
+			if p.Gain(123, -80) != 0 {
+				t.Error(p.Name)
+			}
+		case "Omni 9 dBi":
+			if p.V[10] != p.V[170] || p.V[350] != p.V[190] {
+				t.Error("the vertical cut is not symmetric")
+			}
+		case "Yagi 10 dBi":
+			if math.Abs(p.Gain(24, 0)-7) > .01 || p.Gain(180, 0) > -10 {
+				t.Error(p.Name, p.Gain(24, 0), p.Gain(180, 0))
+			}
 		}
 	}
 }

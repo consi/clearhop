@@ -1,8 +1,11 @@
 import { APRON, SIZE } from './codec.ts';
 import type { Camera } from './camera.ts';
 import { Coverage, type SectorView } from './coverage.ts';
+import { paintOf } from './palette.ts';
 import { rgb, type Layers, type Theme } from './themes.ts';
 import type { Decoded } from './types.ts';
+
+const usualPaint = paintOf('classes', []);
 
 const vertex = `#version 300 es
 uniform vec4 u_place; // west, north, width, height on the screen, -1 to 1
@@ -219,7 +222,7 @@ export class Renderer {
     gl.uniform1f(this.at.u_local, t.local ? 1 : 0);
   }
 
-  draw(cam: Camera, ratio: number, tiles: Placed[], theme: Theme, layers: Layers, strength: number, range: [number, number], sectors: SectorView[] = [], opacity = 1) {
+  draw(cam: Camera, ratio: number, tiles: Placed[], theme: Theme, layers: Layers, strength: number, range: [number, number], sectors: SectorView[] = [], opacity = 1, scale = usualPaint) {
     const gl = this.gl;
     if (gl.isContextLost()) return;
     gl.useProgram(this.program);
@@ -260,7 +263,7 @@ export class Renderer {
       bind(3, q || this.none);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     }
-    if (sectors.length) this.coverage.draw(gl, cam, ratio, sectors, opacity);
+    if (sectors.length) this.coverage.draw(gl, cam, ratio, sectors, opacity, scale);
   }
 }
 

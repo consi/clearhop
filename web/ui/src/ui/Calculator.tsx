@@ -3,9 +3,10 @@ import type { SetStoreFunction } from 'solid-js/store';
 import { Choice, Export, Field, Row } from './Fields.tsx';
 import type { MapView } from '../map/map.ts';
 import type { Point } from '../map/overlay.ts';
+import { Channel } from './Channel.tsx';
 import { Frame } from './Frame.tsx';
 import { Position } from './Position.tsx';
-import { modulations, noises, outage, presets, verdict, type Radio, type Result, type Station } from './link.ts';
+import { channelText, noises, outage, presets, treeHints, treeModes, verdict, type Radio, type Result, type Station } from './link.ts';
 
 interface Props {
   radio: Radio;
@@ -60,7 +61,9 @@ export function Calculator(p: Props) {
                   <Row name="Distance">{v().distance.toFixed(2)} km</Row>
                   <Row name="Received at A">{db(v().up)} dBm <em>needs {db(v().threshold)}</em></Row>
                   <Row name="Received at B">{db(v().received)} dBm <em>needs {db(v().threshold)}</em></Row>
-                  <Row name="Fresnel zone">{v().clearance < 0 ? <b class="bad">line of sight blocked</b> : `${Math.round(v().clearance * 100)} % free`}</Row>
+                  <Row name="Fresnel zone">{v().clearance < 0 ? <b class="bad">{v().bare >= 0 ? 'blocked only by trees' : 'line of sight blocked'}</b> : `${Math.round(v().clearance * 100)} % free`}</Row>
+                  <Show when={r().trees !== 'none' && v().bare > v().clearance + 0.005}><Row name="Without trees">{v().bare < 0 ? 'line of sight blocked' : `${Math.round(v().bare * 100)} % free`}</Row></Show>
+                  <Row name="Trees">{r().trees === 'none' ? 'ignored' : r().trees === 'solid' ? 'solid' : v().foliage > 0 ? <>through them <em>{Math.round(v().trees)} m, {db(v().foliage)} dB</em></> : v().trees > 0 ? 'the wave goes over them' : 'not in the way'}</Row>
                   <Row name="Available">{v().availability.toFixed(v().availability > 99.9 ? 4 : 2)} % <em>{v().margin < 0 ? '' : `out ${outage(v().availability)}`}</em></Row>
                 </dl>
                 <details>
@@ -71,7 +74,7 @@ export function Calculator(p: Props) {
                       <Row name="Diffraction">{db(v().diffraction)} dB</Row>
                       <Row name="Gases">{db(v().gas)} dB</Row>
                     </Show>
-                    <Show when={v().foliage > 0}><Row name="Trees">{db(v().foliage)} dB <em>{Math.round(v().trees)} m</em></Row></Show>
+                    <Show when={v().foliage > 0}><Row name="Trees">{db(v().foliage)} dB</Row></Show>
                     <Row name="A to B">{v().azimuth[0].toFixed(1)}° <em>tilt {v().tilt[0].toFixed(2)}°</em></Row>
                     <Row name="B to A">{v().azimuth[1].toFixed(1)}° <em>tilt {v().tilt[1].toFixed(2)}°</em></Row>
                     <Row name="Terrain error">±{v().sigma.toFixed(2)} m</Row>
@@ -86,7 +89,7 @@ export function Calculator(p: Props) {
       </Show>
       <form onSubmit={(e) => e.preventDefault()}>
         <div class="presets" role="group" aria-label="Radio examples">
-          <For each={presets}>{(x) => <button type="button" onClick={() => batch(() => {
+          <For each={presets}>{(x) => <button type="button" aria-pressed={r().ghz === x.radio.ghz} onClick={() => batch(() => {
             p.setRadio(x.radio);
             p.setRadio('a', x.site);
             p.setRadio('b', x.site);
@@ -111,15 +114,11 @@ export function Calculator(p: Props) {
           </For>
         </div>
         <Field label="Frequency" unit="GHz" min={0.03} max={100} value={r().ghz} onChange={(v) => p.setRadio('ghz', v)} />
+        <Choice label="Trees in the calculation" value={r().trees} options={treeModes} onChange={(v) => p.setRadio('trees', v)} />
+        <p class="hint">{treeHints[r().trees]} The layer on the map changes only the picture.</p>
         <details>
-          <summary>Channel and model</summary>
-          <div class="pair">
-            <Field label="Bandwidth" unit="MHz" min={0.001} max={10000} value={r().mhz} onChange={(v) => p.setRadio('mhz', v)} />
-            <Field label="Signal to noise" unit="dB" min={-30} max={60} step={1} value={r().snr} onChange={(v) => p.setRadio('snr', v)} />
-          </div>
-          <div class="presets" role="group" aria-label="Modulation">
-            <For each={modulations}>{([name, snr]) => <button type="button" aria-pressed={r().snr === snr} onClick={() => p.setRadio('snr', snr)}>{name}</button>}</For>
-          </div>
+          <summary>Channel and model<em>{channelText(r().mhz, r().snr)}</em></summary>
+          <Channel ghz={r().ghz} mhz={r().mhz} snr={r().snr} onChange={(v) => p.setRadio(v)} />
           <Choice label="Polarization" value={r().polarization} options={[['v', 'Vertical'], ['h', 'Horizontal']]} onChange={(v) => p.setRadio('polarization', v)} />
           <Show when={r().ghz < 1}><Choice label="Radio noise" value={r().noise} options={noises} onChange={(v) => p.setRadio('noise', v)} /></Show>
           <Choice label="Model" value={r().model} options={[['budget', 'P.530'], ['p1812', 'P.1812'], ['p2001', 'P.2001']]} onChange={(v) => p.setRadio('model', v)} />

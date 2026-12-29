@@ -3,7 +3,7 @@ import type { Theme } from '../map/themes.ts';
 import { Frame } from './Frame.tsx';
 import type { Result } from './link.ts';
 
-interface Props { result: Result; ghz: number; theme: Theme; hover?: number; onHover(t?: number): void }
+interface Props { result: Result; ghz: number; /** the calculation ignores the trees */ bare: boolean; theme: Theme; hover?: number; onHover(t?: number): void }
 
 const PAD = { left: 46, right: 18, top: 16, bottom: 24 };
 
@@ -18,11 +18,11 @@ function sample(r: Result, t: number): number {
   return i < 0 ? r.profile.at.length - 1 : i;
 }
 
-function describe(r: Result, ghz: number, t: number): string {
+function describe(r: Result, ghz: number, bare: boolean, t: number): string {
   const i = sample(r, t), { at, terrain, object, kind } = r.profile;
   const parts = [`${(at[i] / 1000).toFixed(2)} km`];
   if (kind[i] === '-') return `${parts[0]}, no data`;
-  const free = ray(r, at[i]) - terrain[i] - object[i] - bulge(r, at[i]), zone = fresnel(r, ghz, at[i]);
+  const free = ray(r, at[i]) - terrain[i] - (bare && kind[i] === 't' ? 0 : object[i]) - bulge(r, at[i]), zone = fresnel(r, ghz, at[i]);
   const what = { t: 'trees', b: 'building', w: 'water' }[kind[i]];
   parts.push(`ground ${terrain[i].toFixed(0)} m`);
   if (what) parts.push(object[i] ? `${what} ${object[i].toFixed(0)} m` : what);
@@ -33,7 +33,7 @@ function describe(r: Result, ghz: number, t: number): string {
 
 /** Profile is the window with the terrain between the sites. */
 export function Profile(p: Props) {
-  const text = createMemo(() => (p.hover === undefined ? `${p.result.distance.toFixed(2)} km` : describe(p.result, p.ghz, p.hover)));
+  const text = createMemo(() => (p.hover === undefined ? `${p.result.distance.toFixed(2)} km` : describe(p.result, p.ghz, p.bare, p.hover)));
   return (
     <Frame id="profile" name="the profile" class="dock" label="Terrain profile">
       {({ grip, fold, folded }) => <>
@@ -112,8 +112,10 @@ function Chart(p: Props) {
       if (!color || object[i] <= 0) return;
       const t = terrain[i] + bulge(r, d);
       g.fillStyle = color;
+      g.globalAlpha = p.bare && kind[i] === 't' ? 0.25 : 1;
       g.fillRect(from(i), Y(t + object[i]), bar(i), Y(t) - Y(t + object[i]) + 1);
     });
+    g.globalAlpha = 1;
     g.beginPath();
     g.moveTo(X(0), h);
     let last = terrain[0];

@@ -2,7 +2,11 @@
 package gugik
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -10,6 +14,8 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
@@ -89,7 +95,17 @@ type Client struct {
 	Base  string // address of the index services
 	Cover string // address of the BDOT10k packages
 	DEM   string // address of Copernicus DEM GLO-30
+
+	Index    string                // directory that keeps the answers of the sheet index for indexAge; nothing = do not keep them
+	Fresh    bool                  // do not use the kept answers
+	Progress func(done, total int) // of Sheets and CoverVersions, from one goroutine at a time; can be nil
 }
+
+// indexAge is the time in which an answer of the sheet index is good enough. GUGiK adds surveys some times in a month.
+const indexAge = 24 * time.Hour
+
+// indexWorkers is the number of questions at the same time.
+const indexWorkers = 6
 
 // NewClient returns a client with sensible timeouts.
 func NewClient() *Client {
@@ -147,6 +163,9 @@ func (c *Client) Sheets(ctx context.Context, b ridgeline.Bounds) (map[string][]S
 		year int
 		b    ridgeline.Bounds
 	}
+	if c.Index != "" {
+		cleanIndex(c.Index)
+	}
 	last := time.Now().Year()
 	var jobs []job
 	for _, s := range []series{{false, false, 2018, last}, {true, false, 2019, last}, {false, true, 2010, 2019}, {true, true, 2010, 2019}} {
@@ -164,9 +183,10 @@ func (c *Client) Sheets(ctx context.Context, b ridgeline.Bounds) (map[string][]S
 	var mu sync.Mutex
 	seen := map[string]bool{}
 	var all []feature
+	done := 0
 	ch := make(chan job)
 	var wg sync.WaitGroup
-	for range 6 {
+	for range indexWorkers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -183,6 +203,8 @@ func (c *Client) Sheets(ctx context.Context, b ridgeline.Bounds) (map[string][]S
 						all = append(all, x)
 					}
 				}
+				done++
+				c.progress(done, len(jobs))
 				mu.Unlock()
 			}
 		}()
@@ -220,7 +242,80 @@ loop:
 	return o, nil
 }
 
+func (c *Client) progress(done, total int) {
+	if c.Progress != nil {
+		c.Progress(done, total)
+	}
+}
+
+// features returns the sheets of one year, from the kept answers if they are new. A problem of the disk is not important here.
 func (c *Client) features(ctx context.Context, s series, year int, b ridgeline.Bounds) (o []feature, err error) {
+	file := ""
+	if c.Index != "" {
+		svc, layer := s.layer(year)
+		key := sha256.Sum256(fmt.Appendf(nil, "%s%s %s %.0f,%.0f,%.0f,%.0f", c.Base, svc, layer, b.MinE, b.MinN, b.MaxE, b.MaxN))
+		file = filepath.Join(c.Index, fmt.Sprintf("%x.json.gz", key[:12]))
+		if !c.Fresh && readIndex(file, &o) == nil {
+			return mark(o, s, year), nil
+		}
+	}
+	if o, err = c.ask(ctx, s, year, b); err == nil && file != "" {
+		writeIndex(file, o)
+	}
+	return mark(o, s, year), err
+}
+
+// mark adds the values that are not in the answer.
+func mark(l []feature, s series, year int) []feature {
+	for i := range l {
+		l[i].year, l[i].surface, l[i].kron = year, s.surface, s.kron
+	}
+	return l
+}
+
+func readIndex(file string, o *[]feature) error {
+	i, err := os.Stat(file)
+	if err != nil {
+		return err
+	}
+	if age := time.Since(i.ModTime()); age < 0 || age > indexAge {
+		return errors.New("too old")
+	}
+	b, err := os.ReadFile(file)
+	if err != nil {
+		return err
+	}
+	z, err := gzip.NewReader(bytes.NewReader(b))
+	if err != nil {
+		return err
+	}
+	var l []feature
+	if err := json.NewDecoder(z).Decode(&l); err != nil {
+		return err
+	}
+	*o = l
+	return nil
+}
+
+func writeIndex(file string, l []feature) {
+	var b bytes.Buffer
+	z := gzip.NewWriter(&b)
+	if errors.Join(json.NewEncoder(z).Encode(l), z.Close()) == nil {
+		ridgeline.WriteFileAtomic(file, b.Bytes())
+	}
+}
+
+// cleanIndex deletes the answers that are too old.
+func cleanIndex(dir string) {
+	l, _ := os.ReadDir(dir)
+	for _, x := range l {
+		if i, err := x.Info(); err == nil && i.Mode().IsRegular() && strings.HasSuffix(x.Name(), ".json.gz") && time.Since(i.ModTime()) > indexAge {
+			os.Remove(filepath.Join(dir, x.Name()))
+		}
+	}
+}
+
+func (c *Client) ask(ctx context.Context, s series, year int, b ridgeline.Bounds) (o []feature, err error) {
 	svc, layer := s.layer(year)
 	for start := 0; ; start += pageSize {
 		q := url.Values{"SERVICE": {"WFS"}, "VERSION": {"2.0.0"}, "REQUEST": {"GetFeature"}, "TYPENAMES": {"gugik:" + layer}, "COUNT": {strconv.Itoa(pageSize)}, "STARTINDEX": {strconv.Itoa(start)},
@@ -252,9 +347,7 @@ func (c *Client) features(ctx context.Context, s series, year int, b ridgeline.B
 			return nil, fmt.Errorf("sheet index %s: %s", layer, strings.TrimSpace(page.Exception))
 		}
 		for _, m := range page.Members {
-			f := m.F
-			f.year, f.surface, f.kron = year, s.surface, s.kron
-			o = append(o, f)
+			o = append(o, m.F)
 		}
 		if len(page.Members) < pageSize {
 			return o, nil
@@ -420,32 +513,61 @@ func (c *Client) coverURL(county string) string {
 
 // CoverVersions asks for the date of the land cover package of each county.
 func (c *Client) CoverVersions(ctx context.Context, counties []string) (map[string]string, error) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	o := map[string]string{}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	room := make(chan struct{}, indexWorkers)
 	for _, k := range counties {
-		err := retry(ctx, 5, func() error {
-			req, err := http.NewRequestWithContext(ctx, http.MethodHead, c.coverURL(k), nil)
-			if err != nil {
-				return err
-			}
-			req.Header.Set("User-Agent", userAgent)
-			r, err := c.HTTP.Do(req)
-			if err != nil {
-				return err
-			}
-			r.Body.Close()
-			if r.StatusCode != http.StatusOK {
-				return &statusError{r.StatusCode, c.coverURL(k)}
-			}
-			d, err := http.ParseTime(r.Header.Get("Last-Modified"))
-			if err != nil {
-				return fmt.Errorf("%s has no date", c.coverURL(k))
-			}
-			o[k] = d.UTC().Format("20060102T150405")
-			return nil
-		})
-		if err != nil {
-			return nil, fmt.Errorf("land cover of county %s: %w", k, err)
+		select {
+		case room <- struct{}{}:
+		case <-ctx.Done():
 		}
+		if ctx.Err() != nil {
+			break
+		}
+		wg.Go(func() {
+			defer func() { <-room }()
+			date, err := c.coverDate(ctx, k)
+			if err != nil {
+				cancel(fmt.Errorf("land cover of county %s: %w", k, err))
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			o[k] = date
+			c.progress(len(o), len(counties))
+		})
+	}
+	wg.Wait()
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
 	}
 	return o, nil
+}
+
+func (c *Client) coverDate(ctx context.Context, county string) (date string, err error) {
+	err = retry(ctx, 5, func() error {
+		req, err := http.NewRequestWithContext(ctx, http.MethodHead, c.coverURL(county), nil)
+		if err != nil {
+			return err
+		}
+		req.Header.Set("User-Agent", userAgent)
+		r, err := c.HTTP.Do(req)
+		if err != nil {
+			return err
+		}
+		r.Body.Close()
+		if r.StatusCode != http.StatusOK {
+			return &statusError{r.StatusCode, c.coverURL(county)}
+		}
+		d, err := http.ParseTime(r.Header.Get("Last-Modified"))
+		if err != nil {
+			return fmt.Errorf("%s has no date", c.coverURL(county))
+		}
+		date = d.UTC().Format("20060102T150405")
+		return nil
+	})
+	return date, err
 }

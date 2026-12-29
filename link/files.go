@@ -275,14 +275,28 @@ var Shapes = []Sector{
 	{Peak: 18, AzWidth: 60, ElWidth: 7},
 	{Peak: 16, AzWidth: 30, ElWidth: 30},
 	{Peak: 9, AzWidth: 65, ElWidth: 65},
-	{Peak: dipole, AzWidth: 360, ElWidth: 78},
+	{Peak: 3, AzWidth: 360, ElWidth: 60.5},
 	{Peak: 6, AzWidth: 360, ElWidth: 27},
 	{Peak: 9, AzWidth: 360, ElWidth: 13},
 	{Peak: 12, AzWidth: 360, ElWidth: 6.5},
+	// Yagi antennas with horizontal elements, G = 27000 / (az el). With vertical elements, use a skew of 90 degrees.
+	{Peak: 7, AzWidth: 62, ElWidth: 87, Name: "Yagi 7 dBi"},
+	{Peak: 10, AzWidth: 48, ElWidth: 56, Name: "Yagi 10 dBi"},
+	{Peak: 14, AzWidth: 31, ElWidth: 35, Name: "Yagi 14 dBi"},
+}
+
+// Typical returns the patterns of all typical antennas.
+func Typical() (o []*Pattern) {
+	for _, s := range Shapes {
+		o = append(o, s.Pattern(s.String()))
+	}
+	return append(o, rod("Vertical dipole", dipole), rod("Ground plane", 1.5), &Pattern{Name: "Isotropic"})
 }
 
 func (a Sector) String() string {
 	switch {
+	case a.Name != "":
+		return a.Name
 	case a.AzWidth >= 360:
 		return fmt.Sprintf("Omni %.3g dBi", a.Peak)
 	case a.AzWidth == a.ElWidth && a.AzWidth < 50:

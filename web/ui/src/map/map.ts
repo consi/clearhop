@@ -3,6 +3,7 @@ import DecodeWorker from './decode.worker.ts?worker';
 import NetWorker from './net.worker.ts?worker';
 import type { ClimateView } from './climate.ts';
 import type { SectorView } from './coverage.ts';
+import type { Paint } from './palette.ts';
 import { Overlay, type LinkView, type Place, type Point, type SectorMarks } from './overlay.ts';
 import { Renderer } from './renderer.ts';
 import type { Layers, Theme } from './themes.ts';
@@ -30,7 +31,7 @@ export interface MapEvents {
 export class MapView {
   readonly cam = new Camera();
   link: LinkView = { state: 'none' };
-  sector: { marks: SectorMarks; views: SectorView[]; opacity: number } | undefined;
+  sector: { marks: SectorMarks; views: SectorView[]; opacity: number; paint: Paint } | undefined;
   /** the next press on the map selects a place */
   aiming = false;
   /** the user moved the map */
@@ -258,7 +259,7 @@ export class MapView {
       }
     }
     const { list, moves: fades } = this.tiles.place(this.cam, this.ratio, now);
-    this.renderer.draw(this.cam, this.ratio, list, this.theme, this.layers, this.strength, this.tiles.range, this.sector?.views, this.sector?.opacity);
+    this.renderer.draw(this.cam, this.ratio, list, this.theme, this.layers, this.strength, this.tiles.range, this.sector?.views, this.sector?.opacity, this.sector?.paint);
     this.overlay.draw(this.cam, this.ratio, this.theme, this.layers, Tiles.level(this.cam, this.ratio), this.link, this.sector?.marks, this.climate);
     this.on.view();
     if (moves || more || fades) this.redraw();
@@ -341,7 +342,7 @@ export class MapView {
     };
     el.addEventListener('pointerup', up);
     el.addEventListener('pointercancel', up);
-    el.addEventListener('pointerleave', () => this.on.pointer());
+    el.addEventListener('pointerleave', (e) => e.pointerType !== 'touch' && this.on.pointer()); // a finger leaves after each tap, and the values must stay
     el.addEventListener('wheel', (e) => {
       e.preventDefault();
       this.touched = true;

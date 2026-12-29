@@ -143,8 +143,14 @@ func (a *app) cache(flag string) string {
 	return filepath.Join(a.data, "cache")
 }
 
+// indexDir is the part of the cache with the answers of the sheet index. They are small, and fetch deletes the old ones.
+const indexDir = "index"
+
 func usage(dir string) (files int, bytes int64) {
-	filepath.WalkDir(dir, func(_ string, d os.DirEntry, err error) error {
+	filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err == nil && d.IsDir() && p == filepath.Join(dir, indexDir) {
+			return filepath.SkipDir
+		}
 		if err == nil && !d.IsDir() && d.Name() != ".lock" {
 			if i, err := d.Info(); err == nil {
 				files++
@@ -172,11 +178,15 @@ func (a *app) areas() *cobra.Command {
 			if len(args) == 0 {
 				l = l[:16]
 			}
+			if len(l) == 0 {
+				x, err := m.ParseArea(strings.Join(args, " ")) // a circle or a box, or a reason
+				if err != nil {
+					return err
+				}
+				l = []area.Match{{Key: x.Key, Kind: "area", Name: x.Name}}
+			}
 			if a.json {
 				return writeJSON(os.Stdout, l)
-			}
-			if len(l) == 0 {
-				return fmt.Errorf("nothing found for %q", strings.Join(args, " "))
 			}
 			var rows [][]string
 			for _, x := range l[:min(len(l), 40)] {
@@ -325,14 +335,7 @@ func parseAreas(args []string) (o []*area.Area, err error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, s := range args {
-		x, err := m.ParseArea(s)
-		if err != nil {
-			return nil, err
-		}
-		o = append(o, x)
-	}
-	return
+	return m.ParseAreas(args)
 }
 
 // writeSideFiles puts the boundaries next to the tiles.

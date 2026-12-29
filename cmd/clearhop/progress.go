@@ -94,6 +94,46 @@ func (a *app) run(ctx context.Context, in *gugik.Installer, jobs []gugik.TileJob
 	return <-done
 }
 
+// count shows how many questions of a client have an answer. The returned function ends the line.
+func (a *app) count(cl *gugik.Client, title string) (end func()) {
+	start, last, shown := time.Now(), time.Time{}, false
+	fmt.Fprint(os.Stderr, title)
+	if !a.ui.tty {
+		fmt.Fprintln(os.Stderr)
+	}
+	cl.Progress = func(done, total int) {
+		wait := 100 * time.Millisecond
+		if !a.ui.tty {
+			wait = 30 * time.Second
+		}
+		now := time.Now()
+		if total < 2 || done < total && now.Sub(last) < wait || !a.ui.tty && now.Sub(start) < wait {
+			return
+		}
+		last = now
+		s := fmt.Sprintf("%d/%d", done, total)
+		if el := now.Sub(start); el > 5*time.Second && done < total {
+			s += fmt.Sprintf(", %s left", (el * time.Duration(total-done) / time.Duration(done)).Round(time.Second))
+		}
+		if !a.ui.tty {
+			fmt.Fprintln(os.Stderr, s)
+			return
+		}
+		shown = true
+		full := 24 * done / total
+		fmt.Fprintf(os.Stderr, "\r%s  %s%s %s\033[K", title, strings.Repeat(a.ui.full, full), strings.Repeat(a.ui.empty, 24-full), s)
+	}
+	return func() {
+		cl.Progress = nil
+		if shown {
+			fmt.Fprintf(os.Stderr, "\r%s\033[K", title)
+		}
+		if a.ui.tty {
+			fmt.Fprintln(os.Stderr)
+		}
+	}
+}
+
 type (
 	finished struct{}
 	tick     time.Time

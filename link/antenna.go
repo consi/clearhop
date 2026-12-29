@@ -19,6 +19,7 @@ type Sector struct {
 	Peak    float64 // dBi
 	AzWidth float64 // 3 dB width in degrees; 360 = the same gain in all directions
 	ElWidth float64
+	Name    string // nothing = a name from the widths
 }
 
 // Gain implements Antenna.
@@ -60,6 +61,30 @@ func (a Sector) Pattern(name string) *Pattern {
 	for i := range 360 {
 		x := wrap(float64(i))
 		p.H[i], p.V[i] = a.Peak-a.Gain(x, 0), a.Peak-a.Gain(0, -x)
+	}
+	if a.AzWidth >= 360 {
+		p.mirror()
+	}
+	return p
+}
+
+// mirror makes the back of the vertical cut equal to the front, for antennas without a main direction.
+func (a *Pattern) mirror() {
+	for i := 91; i < 270; i++ {
+		a.V[i] = a.V[(540-i)%360]
+	}
+}
+
+// rod is a vertical rod: a dipole, or a quarter wave with radials, which has almost the same pattern on a mast. Its field is
+// cos(90° sin el) / cos el.
+func rod(name string, peak float64) *Pattern {
+	p := &Pattern{Name: name, Peak: peak}
+	for i := range 360 {
+		s, c := math.Sincos(float64(i) * math.Pi / 180)
+		p.V[i] = 25 // near the ends of the rod
+		if math.Abs(c) > .02 {
+			p.V[i] = math.Min(25, -20*math.Log10(math.Abs(math.Cos(math.Pi/2*s)/c)))
+		}
 	}
 	return p
 }

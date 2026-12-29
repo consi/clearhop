@@ -9,6 +9,7 @@ import (
 	"encoding/csv"
 	"encoding/json"
 	"encoding/xml"
+	"image/color"
 	"image/png"
 	"io"
 	"math"
@@ -297,7 +298,7 @@ func TestSector(t *testing.T) {
 	c := connect(t, address)
 	b := testTile.Bounds()
 	var list []antenna
-	if e := c.call("antennas", map[string]any{}, &list); e != "" || len(list) != len(link.Shapes) || len(list[0].H) != 360 {
+	if e := c.call("antennas", map[string]any{}, &list); e != "" || len(list) != len(link.Typical()) || len(list[0].H) != 360 {
 		t.Fatal(e, len(list))
 	}
 	a := list[1]
@@ -612,9 +613,9 @@ func TestPlan(t *testing.T) {
 	a := typicalAntennas()[1]
 	mast, other := position{b.MinE + 3000, b.MinN + 6000}, position{b.MinE + 4207.3, b.MinN + 6411.9} // not a number of steps apart
 	list := []sectorSite{
-		{"North", mast, 30, 1500, 5.8, "v", -75, sector{Azimuth: 0, Tilt: 2, antenna: a}, 17, 23, 1},
-		{"South, \"low\"", mast, 30, 1500, 5.8, "v", -80, sector{Azimuth: 180, Tilt: 2, antenna: a}, 17, 20, 1},
-		{"Other", other, 25, 1200, 2.4, "h", -78, sector{Azimuth: 270, Tilt: 2, antenna: a}, 15, 23, 1},
+		{"North", mast, 30, 1500, 5.8, "v", -75, sector{Azimuth: 0, Tilt: 2, antenna: a}, 17, 23, 1, 0},
+		{"South, \"low\"", mast, 30, 1500, 5.8, "v", -80, sector{Azimuth: 180, Tilt: 2, antenna: a}, 17, 20, 1, 0},
+		{"Other", other, 25, 1200, 2.4, "h", -78, sector{Azimuth: 270, Tilt: 2, antenna: a}, 15, 23, 1, 0},
 	}
 	const clientPower, clientGain = 20., 18.
 	cover := map[string]any{"clientHeight": 8, "step": 25, "sectors": list, "clientGain": clientGain, "clientPower": clientPower}
@@ -724,5 +725,72 @@ func TestViews(t *testing.T) {
 	c.put(k, grid(2.5, 200)) // over the limit
 	if has(10, 5) || !has(2.5, 105) || !has(2.5, 205) {
 		t.Error("the oldest grid must go")
+	}
+}
+
+// TestPaint compares a picture with a smooth scale with the values of the GeoTIFF.
+func TestPaint(t *testing.T) {
+	_, address := start(t)
+	c := connect(t, address)
+	b := testTile.Bounds()
+	a := typicalAntennas()[1]
+	cover := map[string]any{"clientHeight": 8, "step": 20, "clientGain": 18, "clientPower": 20, "sectors": []sectorSite{{Site: position{b.MinE + 3000, b.MinN + 6000}, Height: 30, Radius: 1500, GHz: 5.8, Threshold: -75, SNR: 20, Sector: sector{antenna: a}, Gain: 17, Power: 23}}}
+	get := func(format string) []byte {
+		t.Helper()
+		var e exportResult
+		if p := c.call("export", map[string]any{"format": format, "cover": cover}, &e); p != "" {
+			t.Fatal(p)
+		}
+		r, err := http.Get("http://" + address + e.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Body.Close()
+		o, _ := io.ReadAll(r.Body)
+		return o
+	}
+	tif := get("tif")
+	for _, x := range []struct {
+		mode string
+		low  float64
+		base float64
+	}{{"signal", -90, 0}, {"snr", 0, -95}, {"margin", -10, -72}} { // the client has 3 dB less power
+		p := paint{x.mode, []stop{{x.low, "#000000"}, {x.low + 20, "#ff0000"}, {x.low + 40, "#ffff00"}}}
+		cover["paint"] = p
+		o := get("png")
+		z, err := zip.NewReader(bytes.NewReader(o), int64(len(o)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, _ := z.Open("coverage.png")
+		m, err := png.Decode(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w, h := m.Bounds().Dx(), m.Bounds().Dy()
+		grid, colours := tif[len(tif)-4*w*h:], map[color.Color]bool{}
+		for i := range w * h {
+			v := float64(math.Float32frombits(binary.LittleEndian.Uint32(grid[4*i:]))) - x.base
+			got := color.NRGBAModel.Convert(m.At(i%w, i/w)).(color.NRGBA)
+			colours[got] = true
+			if !(v >= x.low) {
+				if got.A != 0 {
+					t.Fatalf("%s: %.1f has the colour %v", x.mode, v, got)
+				}
+			} else if want := p.at(v); math.Abs(float64(got.R)-float64(want.R)) > 3 || math.Abs(float64(got.G)-float64(want.G)) > 3 || got.A != paintAlpha {
+				t.Fatalf("%s: %.1f has the colour %v, not %v", x.mode, v, got, want)
+			}
+		}
+		if len(colours) < 30 {
+			t.Error(x.mode, len(colours), "colours")
+		}
+	}
+	if o := get("kmz"); len(o) == 0 {
+		t.Error("no KMZ")
+	}
+	for _, p := range []paint{{"x", nil}, {"snr", nil}, {"snr", []stop{{1, "#000000"}, {1, "#ffffff"}}}, {"snr", []stop{{1, "red"}, {2, "#ffffff"}}}, {"snr", []stop{{3, "#000000"}, {2, "#ffffff"}}}} {
+		if p.check() == nil {
+			t.Errorf("no error for %+v", p)
+		}
 	}
 }

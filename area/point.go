@@ -101,6 +101,8 @@ func ParsePoint(s string) (ridgeline.Point, error) {
 	}
 	a, b, named, ok := pair(t)
 	switch {
+	case !ok && fixLocator(t) != "":
+		return fail(errors.New(wrongLocator(t)))
 	case !ok:
 		return fail(errPoint)
 	case named || math.Abs(a) <= 180 && math.Abs(b) <= 180:
@@ -237,6 +239,33 @@ func nextIsDegree(list []string, index int) bool {
 		}
 	}
 	return false
+}
+
+// fixLocator corrects a locator that has 0 for O, or 1 for I, or the reverse. It returns nothing if this does not give a locator.
+func fixLocator(s string) string {
+	b := []byte(strings.ToUpper(strings.TrimSpace(s)))
+	if len(b) < 4 || b[0] < 'A' || b[1] < 'A' || locator.Match(b) {
+		return ""
+	}
+	for i, c := range b {
+		if letter := i%4 < 2; letter && c == '0' {
+			b[i] = 'O'
+		} else if letter && c == '1' {
+			b[i] = 'I'
+		} else if !letter && c == 'O' {
+			b[i] = '0'
+		} else if !letter && (c == 'I' || c == 'L') {
+			b[i] = '1'
+		}
+	}
+	if !locator.Match(b) {
+		return ""
+	}
+	return string(b)
+}
+
+func wrongLocator(s string) string {
+	return fmt.Sprintf("did you mean the locator %s? The letter O and the digit 0 look the same, and so do I and 1", fixLocator(s))
 }
 
 // fromLocator returns the centre of a square.

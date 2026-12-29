@@ -71,10 +71,10 @@ func Diffraction(p Path) float64 {
 func deltaBullington(p *Path, hs, hr float64) float64 {
 	n := len(p.D)
 	d := p.D[n-1] - p.D[0]
-	tx, rx := math.Max(0, p.TX-hs), math.Max(0, p.RX-hr) // rounding can give a very small negative height
+	tx, rx := max(0, p.TX-hs), max(0, p.RX-hr) // rounding can give a very small negative height
 	rough := bullington(p, p.TX, p.RX, false)
 	smooth := bullington(p, tx, rx, true)
-	return rough + math.Max(0, sphericalEarth(d, tx, rx, p.radius(), p.GHz, p.Pol, p.Sea)-smooth)
+	return rough + max(0, sphericalEarth(d, tx, rx, p.radius(), p.GHz, p.Pol, p.Sea)-smooth)
 }
 
 // bullington replaces all obstacles with one equivalent edge.
@@ -91,8 +91,8 @@ func bullington(p *Path, tx, rx float64, flat bool) float64 {
 		if !flat {
 			h += p.H[i]
 		}
-		st, sr = math.Max(st, (h-tx)/x), math.Max(sr, (h-rx)/(d-x))
-		nu = math.Max(nu, (h-(tx*(d-x)+rx*x)/d)*math.Sqrt(.002*d/(lam*x*(d-x))))
+		st, sr = max(st, (h-tx)/x), max(sr, (h-rx)/(d-x))
+		nu = max(nu, (h-(tx*(d-x)+rx*x)/d)*math.Sqrt(.002*d/(lam*x*(d-x))))
 	}
 	if st >= (rx-tx)/d { // the path is blocked
 		b := (rx - tx + sr*d) / (st + sr)
@@ -131,13 +131,13 @@ func liftSites(x, h []float64, tx, rx, hs, hr float64) (float64, float64) {
 			continue
 		}
 		v := h[i] - (tx*(d-a)+rx*a)/d
-		top, at, ar = math.Max(top, v), math.Max(at, v/a), math.Max(ar, v/(d-a))
+		top, at, ar = max(top, v), max(at, v/a), max(ar, v/(d-a))
 	}
 	if top > 0 {
 		hs -= top * at / (at + ar)
 		hr -= top * ar / (at + ar)
 	}
-	return math.Min(hs, h[0]), math.Min(hr, h[n-1])
+	return min(hs, h[0]), min(hr, h[n-1])
 }
 
 // sphericalEarth returns the diffraction loss of a smooth Earth. The antenna heights are above the smooth surface.
@@ -150,8 +150,8 @@ func sphericalEarth(d, tx, rx, a, ghz float64, pol Polarization, sea float64) fl
 	}
 	c := (tx - rx) / (tx + rx)
 	m := 250 * d * d / (a * (tx + rx))
-	b := 2 * math.Sqrt((m+1)/(3*m)) * math.Cos(math.Pi/3+math.Acos(math.Max(-1, math.Min(1, 3*c/2*math.Sqrt(3*m/math.Pow(m+1, 3)))))/3)
-	d1 := math.Max(0, math.Min(d, d/2*(1+b)))
+	b := 2 * math.Sqrt((m+1)/(3*m)) * math.Cos(math.Pi/3+math.Acos(max(-1, min(1, 3*c/2*math.Sqrt(3*m/math.Pow(m+1, 3)))))/3)
+	d1 := max(0, min(d, d/2*(1+b)))
 	d2 := d - d1
 	h := ((tx-500*d1*d1/a)*d2 + (rx-500*d2*d2/a)*d1) / d
 	need := 17.456 * math.Sqrt(d1*d2*SpeedOfLight/ghz/d)
@@ -163,7 +163,7 @@ func sphericalEarth(d, tx, rx, a, ghz float64, pol Polarization, sea float64) fl
 		free = h / need
 	}
 	am := 500 * math.Pow(d/(math.Sqrt(tx)+math.Sqrt(rx)), 2)
-	return (1 - free) * math.Max(0, firstTerm(d, tx, rx, am, ghz, pol, sea))
+	return (1 - free) * max(0, firstTerm(d, tx, rx, am, ghz, pol, sea))
 }
 
 // firstTerm returns the first term of the residue series for a mixture of land and sea.
@@ -187,12 +187,12 @@ func residue(d, tx, rx, a, ghz float64, pol Polarization, permittivity, conducti
 		f = 11 + 10*math.Log10(x) - 17.6*x
 	}
 	gain := func(h float64) float64 {
-		y := b * .9575 * b * math.Cbrt(ghz*ghz/a) * math.Max(h, 0)
+		y := b * .9575 * b * math.Cbrt(ghz*ghz/a) * max(h, 0)
 		g := 20 * math.Log10(y+.1*y*y*y)
 		if y > 2 {
 			g = 17.6*math.Sqrt(y-1.1) - 5*math.Log10(y-1.1) - 8
 		}
-		return math.Max(g, 2+20*math.Log10(k))
+		return max(g, 2+20*math.Log10(k))
 	}
 	return -f - gain(tx) - gain(rx)
 }

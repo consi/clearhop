@@ -53,7 +53,7 @@ clearhop doctor fetch county:1404 --dry-run
 clearhop doctor fetch county:1404
 ```
 
-An area is a `voivodeship:`, `county:` or `municipality:`, a circle such as `52.43,19.46+15km` or `JO92RK+15km`, or `poland`. You can stop at any time, and the same command continues. The first `fetch` also gets the climate maps from the ITU.
+An area is a `voivodeship:`, `county:` or `municipality:`, a circle such as `52.43,19.46+15km` or `JO92RK+15km`, or `poland`. A name also works, with or without quotes: `clearhop doctor fetch Góra Kalwaria`. If a name has more than one match, the program shows their keys. A locator needs a radius, and its first and last pairs are letters (`KO02OA`, not `KO020A`). You can stop at any time, and the same command continues. The first `fetch` also gets the climate maps from the ITU.
 
 GUGiK sends only approximately 1 MB/s, so start with one county. After the conversion, 1 km² needs approximately 40 KB (all of Poland: 13 GB).
 
@@ -89,14 +89,18 @@ The server can run at the same time. It finds the changes without a restart. `--
 
 ## Use the map
 
-- **Link** (`l`): select two points. Each site has its own height, gain, power and cable loss. Export: KML, CSV, GeoJSON.
+- **Link** (`l`): select two points. Each site has its own height, gain, power and cable loss. The buttons set usual values for a band, and FM, AM, SSB or CW. Export: KML, CSV, GeoJSON.
 - **Coverage** (`s`): put one or many sectors on the map, on the same mast or on new ones. Each sector has its own antenna, azimuth, tilt, height, power and frequency. The map shows the best sector for each place. Load antennas from MSI Planet (`.msi`, `.pln`) or NSMA/TIA-804 (`.adf`) files.
   - A client uses the best sector, or the one that you select for it.
   - A sector without its mark is a draft: it stays in the plan, but the calculations ignore it. On the map, press the number of the selected sector to switch it.
+  - Move the pointer over the coverage to read the signal, the signal-to-noise ratio and the margin. Press a place to keep its values on the map. This is not a client. Press the mark to remove it.
+  - Under "Colours", the map shows classes, or a smooth scale of the margin, the signal or the signal-to-noise ratio. You can change the limits and the colours, and save your own palettes. KMZ and PNG files have the same colours.
+  - Typical antennas: sectors, omnidirectional antennas, a dipole, a ground plane, Yagis and an isotropic antenna. The Yagis have horizontal elements. For vertical ones, set the skew to 90°.
   - Export: KMZ, GeoTIFF, PNG, CSV. The map does not calculate interference between sectors.
 - **Positions:** you can write or paste the position of each site, mast and client, and copy it in the format that you select. The search reads the same formats: degrees (`52.4321, 19.4621`, `52°25'55.56"N 19°27'43.56"E`), EPSG:2180, PL-2000, UTM, a Maidenhead locator (`JO92RK`), or an address from Google Maps or OpenStreetMap.
 - **Antenna files** stay in your browser. Under "Loaded files", you can give them another name or remove them.
 - **Models:** ITU-R P.530, P.1812 and P.2001, with P.833 for trees.
+- **Trees in the calculation:** "Real" uses the smaller loss of two ways, over the trees or through them. "Solid" makes them obstacles like the ground, and "None" ignores them. The layer "Trees and buildings" changes only the picture.
 
 Many users can work with one server. Their settings and plans stay in their browsers. **The server has no passwords**, so use it in your own network or behind a proxy that checks the users and passes WebSockets and the `Host` header.
 

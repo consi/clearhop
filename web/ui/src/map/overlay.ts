@@ -11,8 +11,13 @@ export interface Handle { id: string; x: number; y: number }
 
 export type State = 'none' | 'good' | 'weak' | 'bad';
 
+/** The id of the handle for the picked place. */
+export const MEASURE = 'measure';
+
 /** What the coverage planner shows on the map. */
 export interface SectorMarks {
+  /** a place where the user reads the signal; it is not a client */
+  measured?: { at: Point; text: string[] };
   sectors: {
     id: string;
     name: string;
@@ -48,7 +53,8 @@ interface Lines { level: number; x: number; y: number; paths: Path2D[]; used: nu
 
 /** Overlay draws the lines and the names over the terrain. */
 export class Overlay {
-  places: Place[] = [];
+  private all: Place[] = [];
+  private kinds = new Map<Place['kind'], Place[]>(); // the same places, so a kind that is not visible needs no time
   private g: CanvasRenderingContext2D;
   private lines = new Map<string, Lines | null>(); // null = the answer is on its way
   private labels = new Map<string, HTMLCanvasElement>();
@@ -58,6 +64,19 @@ export class Overlay {
   handles: Handle[] = [];
   /** a position that the user looked for */
   pin?: Point;
+
+  get places(): Place[] {
+    return this.all;
+  }
+  set places(l: Place[]) {
+    this.all = l;
+    this.kinds.clear();
+    for (const p of l) {
+      const k = this.kinds.get(p.kind);
+      if (k) k.push(p);
+      else this.kinds.set(p.kind, [p]);
+    }
+  }
 
   constructor(private canvas: HTMLCanvasElement, private ask: (items: Item[]) => void) {
     this.g = canvas.getContext('2d')!;
@@ -199,13 +218,13 @@ export class Overlay {
     const g = this.g, used: number[][] = [];
     g.setTransform(1, 0, 0, 1, 0, 0);
     // The list has the large areas first. Cities come before the names of areas.
-    for (const pass of ['city', 'district', 'village', 'voivodeship', 'county']) {
-      for (const p of this.places) {
-        if (p.kind !== pass) continue;
-        const [x, y] = cam.toScreen(p.e, p.n);
-        if (x < -80 || y < -20 || x > cam.width + 80 || y > cam.height + 20) continue;
+    const [west, north] = cam.toMap(-80, -20), [east, south] = cam.toMap(cam.width + 80, cam.height + 20);
+    for (const pass of ['city', 'district', 'village', 'voivodeship', 'county'] as const) {
+      for (const p of this.kinds.get(pass) ?? []) {
+        if (p.e < west || p.e > east || p.n < south || p.n > north) continue;
         const s = this.look(p, cam.scale);
         if (!s) continue;
+        const [x, y] = cam.toScreen(p.e, p.n);
         const c = this.label(p.name, { ...s, size: Math.round(s.size) }, theme, ratio);
         const w = c.width / ratio, h = c.height / ratio;
         const box = [x - w / 2 - 6, y - h / 2, x + w / 2 + 6, y + h / 2];
@@ -279,6 +298,7 @@ export class Overlay {
       g.strokeStyle = colors[c.state];
       g.stroke();
     }
+    if (s.measured) this.measure(cam, theme, s.measured.at, s.measured.text);
     // The selected sector is on top. Its lines go to the edge of the circle, the lines of the other ones are short.
     const list = [...s.sectors].sort((a, b) => +a.selected - +b.selected);
     const ends: { id: string; x: number; y: number; name: string; color: string; selected: boolean }[] = [];
@@ -324,6 +344,42 @@ export class Overlay {
       }
       this.handles.push({ id: q.id, x, y });
     }
+  }
+
+  /** measure draws a cross with a label, so it does not look like a client. */
+  private measure(cam: Camera, theme: Theme, at: Point, text: string[]) {
+    const g = this.g, [x, y] = cam.toScreen(...at);
+    for (const [w, c] of [[5, theme.halo], [2, theme.ink]] as const) {
+      g.lineWidth = w;
+      g.strokeStyle = c;
+      g.lineCap = 'round';
+      g.beginPath();
+      for (const [a, b] of [[1, 1], [-1, 1], [1, -1], [-1, -1]]) {
+        g.moveTo(x + 2.5 * a, y + 2.5 * b);
+        g.lineTo(x + 7 * a, y + 7 * b);
+      }
+      g.stroke();
+    }
+    const font = (i: number) => (g.font = `${i ? 500 : 700} 12.5px ${FONT}`), line = 16;
+    const w = Math.max(...text.map((t, i) => (font(i), g.measureText(t).width))) + 18, h = text.length * line + 9;
+    // The label is above the place. At the top of the map it goes below, and at the sides it stays on the screen.
+    const left = Math.max(6, Math.min(cam.width - w - 6, x - w / 2)), below = y - h - 14 < 70, top = below ? y + 14 : y - h - 14;
+    g.beginPath();
+    g.roundRect(left, top, w, h, 6);
+    g.fillStyle = theme.halo;
+    g.globalAlpha = 0.94;
+    g.fill();
+    g.globalAlpha = 1;
+    g.lineWidth = 1;
+    g.strokeStyle = theme.ink;
+    g.stroke();
+    g.fillStyle = theme.ink;
+    g.textBaseline = 'middle';
+    text.forEach((t, i) => {
+      font(i);
+      g.fillText(t, left + 9, top + 5 + line * (i + 0.5) + 1);
+    });
+    this.handles.push({ id: MEASURE, x, y });
   }
 
   private mark(cam: Camera, theme: Theme, p: Point) {

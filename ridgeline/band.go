@@ -257,12 +257,36 @@ func (c *Cursor) BandAt(tag string, p Point) (int32, error) {
 	if err != nil {
 		return 0, err
 	}
-	b, err := r.band(tag)
+	q, err := c.bandBlock(r, k, tag)
 	if err != nil {
 		return 0, err
 	}
+	return q.at(x, y), nil
+}
+
+// bandCells has the values of a band in one block.
+type bandCells struct {
+	same int32 // the value of all cells, or -1
+	n    int   // values on the side of the block
+	v    *[BlockSize * BlockSize]uint8
+}
+
+func (q *bandCells) at(x, y int) int32 {
+	if q.same >= 0 {
+		return q.same
+	}
+	return int32(q.v[y*q.n/BlockSize*q.n+x*q.n/BlockSize])
+}
+
+// bandBlock returns the values of a band in block k. They stay valid until the cursor reads the band of another block. It gives
+// ErrNoData if the tile does not have the band.
+func (c *Cursor) bandBlock(r *tile, k int, tag string) (bandCells, error) {
+	b, err := r.band(tag)
+	if err != nil {
+		return bandCells{}, err
+	}
 	if b.flat != nil && b.flat[k] != mixed {
-		return int32(b.flat[k]), nil
+		return bandCells{same: int32(b.flat[k])}, nil
 	}
 	// Paths from one site read almost the same blocks again and again, and models read land cover and density in turn. So there
 	// is space for 8 x 8 blocks of two bands.
@@ -279,17 +303,17 @@ func (c *Cursor) BandAt(tag string, p Point) (int32, error) {
 		q.b = nil
 		v := c.scratch[:b.n*b.n]
 		if err := b.decode(k, v); err != nil {
-			return 0, err
+			return bandCells{}, err
 		}
 		for i, x := range v {
 			if uint32(x) > 255 {
-				return 0, corrupt("band %s has the value %d", tag, x)
+				return bandCells{}, corrupt("band %s has the value %d", tag, x)
 			}
 			q.v[i] = uint8(x)
 		}
 		q.b, q.k = b, k
 	}
-	return int32(q.v[y*b.n/BlockSize*b.n+x*b.n/BlockSize]), nil
+	return bandCells{-1, b.n, &q.v}, nil
 }
 
 // bandBuffer is a band block that a cursor decoded.
@@ -344,26 +368,28 @@ const TreeHeight = 200
 
 // Density returns the part of the 8 x 8 m square at p that objects of 2 m or more cover, from 0 to 1. LandCover tells if the
 // objects are trees or buildings.
-func (c *Cursor) Density(p Point) (float64, error) { return c.densityIn(nil, p) }
-
-// densityIn uses the decoded block of p, if the caller has it.
-func (c *Cursor) densityIn(b *Block, p Point) (float64, error) {
-	v, err := c.BandAt(TreeDensity, p)
-	if err != nil {
-		return 0, err
-	}
-	if v != DensityFromObstacles {
-		return float64(v) / densityLevels, nil
-	}
+func (c *Cursor) Density(p Point) (float64, error) {
 	r, k, x, y, err := c.locate(p)
 	if err != nil {
 		return 0, err
 	}
-	if b == nil {
-		if b, err = c.load(r, k); err != nil {
-			return 0, err
-		}
+	q, err := c.bandBlock(r, k, TreeDensity)
+	if err != nil {
+		return 0, err
 	}
+	v := q.at(x, y)
+	if v != DensityFromObstacles {
+		return float64(v) / densityLevels, nil
+	}
+	b, err := c.load(r, k)
+	if err != nil {
+		return 0, err
+	}
+	return b.density(x, y), nil
+}
+
+// density calculates the tree density at a cell from the obstacles, see DensityFromObstacles.
+func (b *Block) density(x, y int) float64 {
 	n := 0
 	for j := y &^ 7; j < y&^7+8; j += 2 {
 		for i := x &^ 7; i < x&^7+8; i += 2 {
@@ -372,7 +398,7 @@ func (c *Cursor) densityIn(b *Block, p Point) (float64, error) {
 			}
 		}
 	}
-	return coverOf[n], nil
+	return coverOf[n]
 }
 
 // ObstacleCells returns the side of the obstacle cells in m for each block of a tile, in raster order. 0 = no obstacles.

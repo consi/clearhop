@@ -218,7 +218,7 @@ func (c *Cursor) Profile(ctx context.Context, a, b Point, step float64) iter.Seq
 				yield(Sample{}, ctx.Err())
 				return
 			}
-			at := math.Min(d, float64(i)*step)
+			at := min(d, float64(i)*step)
 			t := 0.0
 			if d > 0 {
 				t = at / d

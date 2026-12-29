@@ -243,19 +243,40 @@ func (r *raster) put(l *layer, id ridgeline.TileID, k Key) {
 	b, t := k.Bounds(), id.Bounds()
 	x, y := int(t.MinE-b.MinE)>>level, int(b.MaxN-t.MaxN)>>level
 	n := l.n
-	heights, mask := make([]int32, n*n), make([]int32, n*n)
-	for i, h := range l.terrain {
-		if heights[i] = noHeight; h != noData {
-			heights[i], mask[i] = int32(h)*10, 1
+	lay(&r.terrain, l.terrain, n, x, y, func(h int16) int32 {
+		if h == noData {
+			return noHeight
 		}
-	}
-	r.terrain.paste(heights, n, x, y)
-	r.mask.paste(mask, n, x, y)
-	r.object.paste(widen(l.object), n, x, y)
-	r.class.paste(widen(l.class), n, x, y)
+		return int32(h) * 10
+	})
+	lay(&r.mask, l.terrain, n, x, y, func(h int16) int32 {
+		if h == noData {
+			return 0
+		}
+		return 1
+	})
+	lay(&r.object, l.object, n, x, y, func(v uint16) int32 { return int32(v) })
+	same := func(v uint8) int32 { return int32(v) }
+	lay(&r.class, l.class, n, x, y, same)
 	if len(l.quality) == n*n {
-		r.quality.paste(widen(l.quality), n, x, y)
+		lay(&r.quality, l.quality, n, x, y, same)
 	} else {
-		r.quality.paste(widen(l.quality), n/2, x/2, y/2)
+		lay(&r.quality, l.quality, n/2, x/2, y/2, same)
+	}
+}
+
+// lay is paste for values of another type. It changes only the values that the raster needs, because a tile often shows a small
+// part of an overview.
+func lay[T int16 | uint16 | uint8](g *grid, src []T, w, x0, y0 int, change func(T) int32) {
+	x0, y0 = x0+g.apron, y0+g.apron
+	a, b := max(0, -x0), min(w, g.n-x0)
+	if a >= b {
+		return
+	}
+	for y := max(0, -y0); y < min(w, g.n-y0); y++ {
+		o := g.v[(y0+y)*g.n+x0+a:]
+		for i, v := range src[y*w+a : y*w+b] {
+			o[i] = change(v)
+		}
 	}
 }

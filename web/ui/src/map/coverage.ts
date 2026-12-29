@@ -1,4 +1,5 @@
 import type { Camera } from './camera.ts';
+import { classes, type Paint } from './palette.ts';
 import type { Patch } from './types.ts';
 
 /** An antenna from the server. The cuts have the loss for each degree in steps of 0.2 dB. */
@@ -17,16 +18,21 @@ export interface SectorView {
   antenna: Antenna;
   /** power + gains - losses - threshold: the margin for a path without loss, in the weaker direction, dB */
   budget: number;
+  /** receiver threshold, dBm */
+  threshold: number;
+  /** signal-to-noise ratio that the threshold includes, dB */
+  snr: number;
+  /** the client receives this more than the weaker direction has, dB */
+  extra: number;
   /** draw the edge of its circle */
   edge: boolean;
 }
 
-/** The classes of the margin. web/export.go has the same colours. */
-export const classes: { from: number; name: string; color: string }[] = [
-  { from: 20, name: '20 dB or more', color: '#5b2a86' },
-  { from: 10, name: '10 to 20 dB', color: '#d0417e' },
-  { from: 0, name: '0 to 10 dB', color: '#f7a541' },
-];
+/** offset changes a margin to the value of a scale. The signal and its ratio to the noise are at the client. */
+const offset = (s: SectorView, mode: Paint['mode']) => (mode === 'signal' ? s.extra + s.threshold : mode === 'snr' ? s.extra + s.snr : 0);
+
+/** Probe has the values of the best sector at one place. */
+export interface Probe { id: string; margin: number; signal: number; snr: number }
 
 interface Layer { west: number; north: number; step: number; width: number; height: number; data: Uint8Array; texture?: WebGLTexture; dirty: [number, number]; rows: number }
 
@@ -58,7 +64,8 @@ out vec4 color;
 uniform usampler2D u_detail, u_older, u_fine, u_middle, u_coarse, u_cuts;
 uniform vec4 u_d, u_e, u_a, u_b, u_c; // for each map: west, north (m from the site, south is positive), 1 / step, width; 0 = no map
 uniform vec3 u_mount;  // azimuth, tilt, skew in radians
-uniform float u_budget, u_edge, u_radius, u_pixel;
+uniform float u_budget, u_low, u_steps, u_edge, u_radius, u_pixel;
+uniform bool u_sure; // the first map is complete, so a place without a value in it has no data
 
 // at returns the loss and the elevation, mixed from four places, and the part of them that has a value.
 vec3 at(usampler2D map, vec4 m) {
@@ -84,10 +91,18 @@ void main() {
   if (r > u_radius) discard;
   vec3 s = vec3(0.0);
   if (u_d.w > 0.0) s = at(u_detail, u_d);
+  bool sure = false;
+  if (u_sure) {
+    vec2 q = (v - u_d.xy) * u_d.z;
+    sure = q.x >= 0.0 && q.y >= 0.0 && q.x <= u_d.w - 1.0 && q.y <= float(textureSize(u_detail, 0).y - 1);
+  }
+  if (sure) { if (s.z < 0.4) s.z = 0.0; }
+  else {
   if (s.z < 0.4 && u_e.w > 0.0) s = at(u_older, u_e);
   if (s.z < 0.4 && u_a.w > 0.0) s = at(u_fine, u_a);
   if (s.z < 0.4 && u_b.w > 0.0) s = at(u_middle, u_b);
   if (s.z < 0.4 && u_c.w > 0.0) s = at(u_coarse, u_c);
+  }
   float ring = u_edge * (1.0 - smoothstep(0.0, 1.5, abs(u_radius - r) / u_pixel - 0.5)), value = 0.0;
   if (s.z > 0.0) {
     float loss = ${LOSS_START}.0 + (s.x / s.z - 1.0) * ${LOSS_STEP}, el = radians((s.y / s.z - 128.0) * ${ANGLE_STEP});
@@ -98,12 +113,12 @@ void main() {
     float right = d.y * cs - up * ss;
     up = up * cs + d.y * ss;
     float m = u_budget - loss - cut(0, atan(right, forward)) - cut(1, -asin(clamp(up, -1.0, 1.0)));
-    if (m >= 0.0) value = min(255.0, 1.0 + floor(m * 4.0)) / 255.0;
+    if (m >= u_low) value = min(255.0, 1.0 + floor((m - u_low) * u_steps)) / 255.0;
   }
   color = vec4(value, ring, 0.0, 1.0);
 }`;
 
-// All sectors go into one picture first, where the largest margin stays. Then this gives it the colours.
+// All sectors go into one picture first, where the largest value stays. Then this gives it the colours.
 const screen = `#version 300 es
 void main() {
   gl_Position = vec4(vec2(gl_VertexID & 1, gl_VertexID >> 1) * 2.0 - 1.0, 0.0, 1.0);
@@ -111,15 +126,15 @@ void main() {
 const paint = `#version 300 es
 precision highp float;
 out vec4 color;
-uniform sampler2D u_margin;
+uniform sampler2D u_value, u_ramp;
 uniform float u_opacity;
-uniform vec3 u_class[3];
+uniform vec3 u_ring;
 void main() {
-  vec2 t = texelFetch(u_margin, ivec2(gl_FragCoord.xy), 0).rg;
-  float v = floor(t.r * 255.0 + 0.5);
-  vec4 o = v > 0.0 ? vec4(v > 80.0 ? u_class[0] : v > 40.0 ? u_class[1] : u_class[2], u_opacity) : vec4(0.0);
+  vec2 t = texelFetch(u_value, ivec2(gl_FragCoord.xy), 0).rg;
+  vec4 o = texelFetch(u_ramp, ivec2(int(t.r * 255.0 + 0.5), 0), 0);
+  o.a *= u_opacity;
   o.rgb *= o.a;
-  color = mix(o, vec4(u_class[1], 1.0), t.g * 0.8);
+  color = mix(o, vec4(u_ring, 1.0), t.g * 0.8);
 }`;
 
 /** Detail is a map of a part of the circle. */
@@ -195,10 +210,50 @@ class Grid {
       }
     }
   }
+  /** known returns the coarse, the middle and the fine map. A coarser map than a complete one has no more data, only larger places. */
+  known(): (Layer | undefined)[] {
+    const best = this.layers.findLastIndex((x) => x && full(x));
+    return [0, 1, 2].map((i) => (i >= best ? this.layers[i] : undefined));
+  }
+  /** value mixes the loss and the elevation of the four places around a point, as the shader does. */
+  value(e: number, n: number): [number, number] | undefined {
+    const inside = (l: Layer) => e >= l.west && n <= l.north && e <= l.west + (l.width - 1) * l.step && n >= l.north - (l.height - 1) * l.step;
+    const l = this.details.find((l) => full(l) && inside(l)) ?? this.complete();
+    if (!l) return;
+    const x = (e - l.west) / l.step, y = (l.north - n) / l.step, i = Math.floor(x), j = Math.floor(y);
+    let loss = 0, angle = 0, sum = 0;
+    for (let k = 0; k < 4; k++) {
+      const p = i + (k & 1), q = j + (k >> 1), w = (k & 1 ? x - i : 1 - x + i) * (k >> 1 ? y - j : 1 - y + j), at = 2 * (q * l.width + p);
+      if (p < 0 || q < 0 || p >= l.width || q >= l.height || !l.data[at]) continue;
+      loss += w * l.data[at];
+      angle += w * l.data[at + 1];
+      sum += w;
+    }
+    return sum >= 0.4 ? [loss / sum, angle / sum] : undefined;
+  }
   /** complete returns the finest map that has all rows. */
   complete() {
     return this.layers.findLast((x) => x && full(x));
   }
+}
+
+/**
+ * marginOf returns the function for the margin of a sector at a place: x and y are m to the east and to the north, and the loss and
+ * the angle are as in the map. It is the same formula as in the shader.
+ */
+function marginOf(s: SectorView): (loss: number, angle: number, x: number, y: number) => number {
+  const rad = Math.PI / 180;
+  const ct = Math.cos(s.tilt * rad), st = Math.sin(s.tilt * rad), cs = Math.cos(s.skew * rad), ss = Math.sin(s.skew * rad);
+  const cut = (c: Uint8Array, angle: number) => {
+    const a = (angle / rad + 720) % 360, i = Math.floor(a);
+    return c[i % 360] + (c[(i + 1) % 360] - c[i % 360]) * (a - i);
+  };
+  return (loss, angle, x, y) => {
+    const el = (angle - 128) * ANGLE_STEP * rad, az = Math.atan2(x, y) - s.azimuth * rad, ce = Math.cos(el);
+    const dx = ce * Math.cos(az), dy = ce * Math.sin(az), dz = Math.sin(el);
+    const forward = dx * ct - dz * st, up = dx * st + dz * ct, right = dy * cs - up * ss, top = up * cs + dy * ss;
+    return s.budget - LOSS_START - (loss - 1) * LOSS_STEP - (cut(s.antenna.h, Math.atan2(right, forward)) + cut(s.antenna.v, -Math.asin(Math.max(-1, Math.min(1, top))))) * CUT_STEP;
+  };
 }
 
 /** Coverage keeps the path loss of all sites and draws the margin of the best sector over the terrain. */
@@ -211,6 +266,7 @@ export class Coverage {
   private at: Record<string, WebGLUniformLocation | null> = {};
   private paintAt: Record<string, WebGLUniformLocation | null> = {};
   private cuts = new Map<Antenna, WebGLTexture>();
+  private ramp?: { texture: WebGLTexture; data: Uint8Array };
   private target?: { texture: WebGLTexture; frame: WebGLFramebuffer; width: number; height: number };
   private clock = 0;
   /** the noise of the last map */
@@ -289,7 +345,7 @@ export class Coverage {
     this.keep(gl, []);
   }
   lost() {
-    this.program = this.painter = this.target = undefined;
+    this.program = this.painter = this.target = this.ramp = undefined;
     this.cuts.clear();
     for (const g of this.grids.values()) g.lost();
   }
@@ -303,7 +359,7 @@ export class Coverage {
     return this.grids.get(this.shown.get(s.id) ?? '');
   }
 
-  draw(gl: WebGL2RenderingContext, cam: Camera, ratio: number, list: SectorView[], opacity: number) {
+  draw(gl: WebGL2RenderingContext, cam: Camera, ratio: number, list: SectorView[], opacity: number, scale: Paint) {
     const todo = list.flatMap((s) => {
       const g = this.grid(s);
       if (!g) return [];
@@ -316,8 +372,9 @@ export class Coverage {
       this.program = this.build(gl, vertex, fragment, this.at);
       ['u_detail', 'u_older', 'u_fine', 'u_middle', 'u_coarse', 'u_cuts'].forEach((name, i) => gl.uniform1i(this.at[name], i));
       this.painter = this.build(gl, screen, paint, this.paintAt);
-      gl.uniform1i(this.paintAt.u_margin, 0);
-      gl.uniform3fv(this.paintAt.u_class, classes.flatMap((c) => [1, 3, 5].map((i) => parseInt(c.color.slice(i, i + 2), 16) / 255)));
+      gl.uniform1i(this.paintAt.u_value, 0);
+      gl.uniform1i(this.paintAt.u_ramp, 1);
+      gl.uniform3f(this.paintAt.u_ring, 0.82, 0.25, 0.49);
     }
     if (this.target?.width !== width || this.target.height !== height) {
       if (this.target) {
@@ -351,8 +408,9 @@ export class Coverage {
         this.cuts.set(s.antenna, cuts);
       } else gl.bindTexture(gl.TEXTURE_2D, cuts);
       // The next detail map is only visible until the first one is complete.
-      const [detail, older] = g.details;
-      [detail, detail && !full(detail) ? older : undefined, g.layers[2], g.layers[1], g.layers[0]].forEach((l, i) => {
+      const [detail, older] = g.details, [coarse, middle, fine] = g.known();
+      gl.uniform1i(this.at.u_sure, detail && full(detail) ? 1 : 0);
+      [detail, detail && !full(detail) ? older : undefined, fine, middle, coarse].forEach((l, i) => {
         gl.activeTexture(gl.TEXTURE0 + i);
         if (l) {
           if (!l.texture) l.texture = this.texture(gl, gl.RG8UI, l.width, l.height);
@@ -367,7 +425,9 @@ export class Coverage {
       gl.uniform4f(this.at.u_ground, -r, -r, 2 * r, 2 * r);
       const rad = Math.PI / 180;
       gl.uniform3f(this.at.u_mount, s.azimuth * rad, s.tilt * rad, s.skew * rad);
-      gl.uniform1f(this.at.u_budget, s.budget);
+      gl.uniform1f(this.at.u_budget, s.budget + offset(s, scale.mode));
+      gl.uniform1f(this.at.u_low, scale.low);
+      gl.uniform1f(this.at.u_steps, scale.steps);
       gl.uniform1f(this.at.u_edge, s.edge ? 1 : 0);
       gl.uniform1f(this.at.u_radius, g.radius);
       gl.uniform1f(this.at.u_pixel, cam.scale / ratio);
@@ -378,8 +438,31 @@ export class Coverage {
     gl.useProgram(this.painter!);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.target.texture);
+    gl.activeTexture(gl.TEXTURE1);
+    if (this.ramp) gl.bindTexture(gl.TEXTURE_2D, this.ramp.texture);
+    else this.ramp = { texture: this.texture(gl, gl.RGBA8, 256, 1), data: new Uint8Array() };
+    if (this.ramp.data !== scale.ramp) {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 256, 1, gl.RGBA, gl.UNSIGNED_BYTE, scale.ramp);
+      this.ramp.data = scale.ramp;
+    }
     gl.uniform1f(this.paintAt.u_opacity, opacity);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+
+  /** probe reads the values at a place, from the sector with the largest value of the scale. */
+  probe(list: SectorView[], mode: Paint['mode'], e: number, n: number): Probe | undefined {
+    let best: Probe | undefined, most = -Infinity;
+    for (const s of list) {
+      const g = this.grid(s), x = e - s.e, y = n - s.n;
+      if (!g || x * x + y * y > g.radius * g.radius) continue;
+      const v = g.value(e, n);
+      if (!v) continue;
+      const margin = marginOf(s)(v[0], v[1], x, y);
+      if (margin + offset(s, mode) <= most) continue;
+      most = margin + offset(s, mode);
+      best = { id: s.id, margin, signal: margin + offset(s, 'signal'), snr: margin + offset(s, 'snr') };
+    }
+    return best;
   }
 
   /** shares calculates the part of all circles for each class of the best sector, and their area in km². The classes have one more value: places without data. */
@@ -392,22 +475,15 @@ export class Coverage {
     // approximately 50000 places for all sectors together, so the time does not depend on their number
     const step = Math.max(1, Math.sqrt((Math.PI * work.reduce((a, w) => a + w.r * w.r, 0)) / 50000));
     const best = new Map<number, number>(); // place -> margin
-    const rad = Math.PI / 180, deg = (v: number) => (Math.round(v / rad) + 720) % 360;
     for (const { s, l, r } of work) {
-      const ct = Math.cos(s.tilt * rad), st = Math.sin(s.tilt * rad), cs = Math.cos(s.skew * rad), ss = Math.sin(s.skew * rad);
+      const margin = marginOf(s);
       for (let j = Math.ceil((s.n - r) / step); j * step <= s.n + r; j++) {
         for (let i = Math.ceil((s.e - r) / step); i * step <= s.e + r; i++) {
           const x = i * step - s.e, y = j * step - s.n;
           if (x * x + y * y > r * r) continue;
           const c = Math.round((i * step - l.west) / l.step), d = Math.round((l.north - j * step) / l.step);
           const k = 2 * (d * l.width + c), a = c >= 0 && d >= 0 && c < l.width && d < l.height ? l.data[k] : 0;
-          let m = -Infinity;
-          if (a) {
-            const el = (l.data[k + 1] - 128) * ANGLE_STEP * rad, az = Math.atan2(x, y) - s.azimuth * rad, ce = Math.cos(el);
-            const dx = ce * Math.cos(az), dy = ce * Math.sin(az), dz = Math.sin(el);
-            const forward = dx * ct - dz * st, up = dx * st + dz * ct, right = dy * cs - up * ss, top = up * cs + dy * ss;
-            m = s.budget - LOSS_START - (a - 1) * LOSS_STEP - (s.antenna.h[deg(Math.atan2(right, forward))] + s.antenna.v[deg(-Math.asin(Math.max(-1, Math.min(1, top))))]) * CUT_STEP;
-          }
+          const m = a ? margin(a, l.data[k + 1], x, y) : -Infinity;
           const place = j * 4194304 + i;
           if (!(best.get(place)! >= m)) best.set(place, m);
         }

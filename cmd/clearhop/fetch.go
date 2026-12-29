@@ -156,11 +156,13 @@ func (a *app) want(ctx context.Context, cat *gugik.Catalog, cl *gugik.Client, ar
 	if err != nil {
 		return nil, err
 	}
+	cl.Fresh = update
 	ids := map[string]bool{}
 	var counties []string // to ask again
 	for _, x := range areas {
-		fmt.Fprintf(os.Stderr, "Reading the sheet index for %s\n", x.Name)
+		end := a.count(cl, "Reading the sheet index for "+x.Name)
 		all, err := cl.Sheets(ctx, x.Bounds)
+		end()
 		if err != nil {
 			return nil, err
 		}
@@ -183,6 +185,8 @@ func (a *app) want(ctx context.Context, cat *gugik.Catalog, cl *gugik.Client, ar
 			counties = append(counties, gugik.Counties(pick)...)
 		}
 	}
+	end := a.count(cl, "Reading the dates of the land cover")
+	defer end()
 	return ids, cat.FindCover(ctx, cl, counties)
 }
 
@@ -211,6 +215,7 @@ func (a *app) change(ctx context.Context, f fetchFlags, edit func(context.Contex
 		return err
 	}
 	cl := gugik.NewClient()
+	cl.Index = filepath.Join(a.cache(f.cache), indexDir)
 	force, err := edit(ctx, cat, cl)
 	if err != nil {
 		return err

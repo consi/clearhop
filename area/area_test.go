@@ -54,6 +54,31 @@ func TestParseArea(t *testing.T) {
 	}
 }
 
+func TestParseAreas(t *testing.T) {
+	m := polandMap(t)
+	for in, want := range map[string]string{
+		"Góra Kalwaria": "municipality:141801", "municipality: 141801": "municipality:141801", "Strzelce Opolskie poland": "municipality:161105 poland",
+		"county:1404 municipality:141801": "county:1404 municipality:141801", "52.43, 19.46 + 15 km county:1404": "52.43,19.46+15km county:1404",
+		"52.43,19.46+15km 52.5,19.6+10km": "52.43,19.46+15km 52.5,19.6+10km", "KO02OA+15km": "52.020833,21.208333+15km",
+	} {
+		l, err := m.ParseAreas(strings.Fields(in))
+		var keys []string
+		for _, a := range l {
+			keys = append(keys, a.Key)
+		}
+		if got := strings.Join(keys, " "); err != nil || got != want {
+			t.Errorf("%q: %q, not %q: %v", in, got, want, err)
+		}
+	}
+	for in, want := range map[string]string{
+		"KO020A+15km": "KO02OA?", "KO020A": "KO02OA+15km", "KO02OA": "KO02OA+15km", "Wysokie Mazowieckie": "2 matches", "Góra Atlantis": "nothing found", "100100": "nothing found", "K1020A": "nothing found",
+	} {
+		if l, err := m.ParseAreas(strings.Fields(in)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%q: %v %v", in, l, err)
+		}
+	}
+}
+
 func TestTouches(t *testing.T) {
 	a, err := polandMap(t).ParseArea("county:1404")
 	if err != nil {

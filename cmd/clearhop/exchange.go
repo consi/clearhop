@@ -98,10 +98,10 @@ func codeAreas(args []string) ([]ridgeline.ExportArea, error) {
 		return nil, err
 	}
 	var o []ridgeline.ExportArea
-	for i, x := range l {
+	for _, x := range l {
 		code, ok := x.Code()
 		if !ok {
-			return nil, fmt.Errorf("area %q: a circle or a box is not possible here; use a voivodeship, a county, a municipality or poland", args[i])
+			return nil, fmt.Errorf("area %q: a circle or a box is not possible here; use a voivodeship, a county, a municipality or poland", x.Key)
 		}
 		o = append(o, ridgeline.ExportArea{Key: x.Key, Name: x.Name, Code: code})
 	}

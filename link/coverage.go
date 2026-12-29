@@ -7,6 +7,7 @@ import (
 	"iter"
 	"math"
 	"runtime"
+	"slices"
 	"sync"
 
 	"github.com/consi/clearhop/ridgeline"
@@ -81,16 +82,20 @@ func Cover(ctx context.Context, st *ridgeline.Store, tx Site, r Radio, a Area) i
 			n = runtime.GOMAXPROCS(0)
 		}
 		ctx, cancel := context.WithCancel(ctx)
-		type result struct {
-			row Row
-			err error
+		// The rows go out in bands. The workers calculate squares of a band, because the paths to neighbouring places go through the
+		// same blocks. With complete rows, the blocks do not fit into the cache, and each one is decoded again and again.
+		side := max(4, min(8, int(squareSize/a.Step))) // larger squares are not faster, and the rows come later
+		width, height := span.east-span.west+1, span.north-span.south+1
+		type band struct {
+			rows []Row
+			errs []error // of each square
+			left sync.WaitGroup
 		}
-		// Each row has its own channel, so the rows keep their sequence. The queue limits the rows in memory.
 		type job struct {
-			index int
-			out   chan result
+			*band
+			square int
 		}
-		jobs, queue := make(chan job), make(chan chan result, 2*n)
+		jobs, queue := make(chan job, n), make(chan *band, 2) // the queue limits the rows in memory
 		var wg sync.WaitGroup
 		defer wg.Wait()
 		defer cancel()
@@ -101,8 +106,8 @@ func Cover(ctx context.Context, st *ridgeline.Store, tx Site, r Radio, a Area) i
 				w := worker{engine: newEngine(st.Cursor(), r), tx: tx, a: a}
 				defer w.c.Close()
 				for j := range jobs {
-					row, err := w.row(ctx, j.index, span)
-					j.out <- result{row, err}
+					j.errs[j.square] = w.square(ctx, j.rows, j.square*side, min((j.square+1)*side, width))
+					j.left.Done()
 				}
 			}()
 		}
@@ -111,25 +116,33 @@ func Cover(ctx context.Context, st *ridgeline.Store, tx Site, r Radio, a Area) i
 			defer wg.Done()
 			defer close(jobs)
 			defer close(queue)
-			for i := range span.north - span.south + 1 {
-				out := make(chan result, 1)
+			for first := 0; first < height; first += side {
+				b := &band{rows: make([]Row, min(side, height-first)), errs: make([]error, (width+side-1)/side)}
+				for i := range b.rows {
+					north := span.north - first - i
+					b.rows[i] = Row{Index: first + i, Rows: height, East: span.west, North: north, West: a.Center.E + float64(span.west)*a.Step, Northing: a.Center.N + float64(north)*a.Step, Received: make([]float32, width), Elevation: make([]float32, width)}
+				}
+				b.left.Add(len(b.errs))
 				select {
-				case queue <- out:
+				case queue <- b:
 				case <-ctx.Done():
 					return
 				}
-				select {
-				case jobs <- job{i, out}:
-				case <-ctx.Done():
-					out <- result{err: ctx.Err()}
-					return
+				for i := range b.errs {
+					jobs <- job{b, i} // the workers take all jobs, also after the end of the context
 				}
 			}
 		}()
-		for out := range queue {
-			v := <-out
-			if !yield(v.row, v.err) || v.err != nil {
+		for b := range queue {
+			b.left.Wait()
+			if i := slices.IndexFunc(b.errs, func(err error) bool { return err != nil }); i >= 0 {
+				yield(Row{}, b.errs[i])
 				return
+			}
+			for _, row := range b.rows {
+				if !yield(row, nil) {
+					return
+				}
 			}
 		}
 		if err := ctx.Err(); err != nil {
@@ -137,6 +150,9 @@ func Cover(ctx context.Context, st *ridgeline.Store, tx Site, r Radio, a Area) i
 		}
 	}
 }
+
+// squareSize is the largest side in m of the squares of places that one worker calculates.
+const squareSize = 2000
 
 type worker struct {
 	*engine
@@ -159,24 +175,27 @@ func (a *Area) span() (span, bool) {
 	return o, o.west <= o.east && o.south <= o.north
 }
 
-func (w *worker) row(ctx context.Context, index int, s span) (Row, error) {
-	n, north := s.east-s.west+1, s.north-index
-	o := Row{Index: index, Rows: s.north - s.south + 1, East: s.west, North: north, West: w.a.Center.E + float64(s.west)*w.a.Step, Northing: w.a.Center.N + float64(north)*w.a.Step, Received: make([]float32, n), Elevation: make([]float32, n)}
-	for i := range o.Received {
-		if w.a.Known != nil {
-			if v, el, ok := w.a.Known(s.west+i, north); ok {
-				o.Received[i], o.Elevation[i] = v, el
-				continue
+// square calculates the places from one column to another one in some rows.
+func (w *worker) square(ctx context.Context, rows []Row, from, to int) error {
+	for _, o := range rows {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		for i := from; i < to; i++ {
+			if w.a.Known != nil {
+				if v, el, ok := w.a.Known(o.East+i, o.North); ok {
+					o.Received[i], o.Elevation[i] = v, el
+					continue
+				}
 			}
+			v, el, err := w.received(ctx, ridgeline.Point{E: o.West + float64(i)*w.a.Step, N: o.Northing})
+			if err != nil {
+				return err
+			}
+			o.Received[i], o.Elevation[i] = float32(v), float32(el)
 		}
-		p := ridgeline.Point{E: o.West + float64(i)*w.a.Step, N: o.Northing}
-		v, el, err := w.received(ctx, p)
-		if err != nil {
-			return o, err
-		}
-		o.Received[i], o.Elevation[i] = float32(v), float32(el)
 	}
-	return o, nil
+	return nil
 }
 
 // received returns the power at one receiver and its elevation. It uses a coarser profile than Evaluate on long paths.
@@ -214,7 +233,7 @@ func (w *worker) received(ctx context.Context, p ridgeline.Point) (power, elevat
 // profile reads the heights of the path to p. Paths for which Samples gives a distance of 4 m or more use sketches of the blocks.
 // The sites are always exact.
 func (w *worker) profile(ctx context.Context, p ridgeline.Point, d float64) (err error) {
-	step := math.Max(1, d/float64(cmp.Or(w.a.Samples, 800)))
+	step := max(1, d/float64(cmp.Or(w.a.Samples, 800)))
 	w.bands = w.bands[:0]
 	if step < ridgeline.SketchStep {
 		w.buf, err = w.c.AppendProfile(ctx, w.buf[:0], w.tx.Point, p, step)
@@ -227,7 +246,7 @@ func (w *worker) profile(ctx context.Context, p ridgeline.Point, d float64) (err
 	step = ridgeline.SketchStep // more would not see all obstacles
 	n := int(math.Ceil(d/step - 1e-9))
 	for i := range n + 1 {
-		at := math.Min(d, float64(i)*step)
+		at := min(d, float64(i)*step)
 		q := w.tx.Point.Lerp(p, at/d)
 		var s ridgeline.SketchSample
 		if i == 0 || i == n {

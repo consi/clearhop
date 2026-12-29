@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -262,7 +263,10 @@ func TestRetryLocalError(t *testing.T) {
 
 func TestFindCover(t *testing.T) {
 	var asked []string
+	var mu sync.Mutex
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
 		asked = append(asked, filepath.Base(r.URL.Path)[:4])
 		w.Header().Set("Last-Modified", time.Unix(1.7e9, 0).UTC().Format(http.TimeFormat))
 	}))
@@ -273,6 +277,7 @@ func TestFindCover(t *testing.T) {
 	if err := cat.FindCover(t.Context(), &Client{HTTP: srv.Client(), Cover: srv.URL + "/"}, []string{"1404"}); err != nil {
 		t.Fatal(err)
 	}
+	slices.Sort(asked)
 	if !slices.Equal(asked, []string{"0418", "1404"}) || cat.Cover["1419"] != "old" {
 		t.Error("asked for", asked, cat.Cover)
 	}
@@ -413,5 +418,46 @@ func TestNeeds(t *testing.T) {
 		if n, err := in.Needs(jobs); err != nil || n.Files != 12 || n.Bytes != 6*pair || n.Disk != x.disk {
 			t.Errorf("%+v: %+v %v", x, n, err)
 		}
+	}
+}
+
+// TestIndex makes sure that a second question uses the kept answers, and that an update does not.
+func TestIndex(t *testing.T) {
+	srv := newServer(t)
+	var asked atomic.Int32
+	count := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked.Add(1)
+		srv.ServeHTTP(w, r)
+	}))
+	defer count.Close()
+	last := [2]int{}
+	c := &Client{HTTP: count.Client(), Base: count.URL + "/", Index: filepath.Join(t.TempDir(), "index"), Progress: func(done, total int) { last = [2]int{done, total} }}
+	area := ridgeline.Bounds{MinE: cornerE - 300, MinN: cornerN - 300, MaxE: cornerE + 300, MaxN: cornerN + 300}
+	first, err := c.Sheets(t.Context(), area)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := asked.Load()
+	if n == 0 || last[0] != last[1] || last[1] != int(n) {
+		t.Error(n, "questions, progress", last)
+	}
+	again, err := c.Sheets(t.Context(), area)
+	if err != nil || asked.Load() != n || !reflect.DeepEqual(first, again) {
+		t.Error("the second answer:", err, asked.Load()-n, "questions", again)
+	}
+	files, _ := filepath.Glob(filepath.Join(c.Index, "*"))
+	old := time.Now().Add(-2 * indexAge)
+	for _, f := range files {
+		os.Chtimes(f, old, old)
+	}
+	os.WriteFile(filepath.Join(c.Index, "note.txt"), nil, 0o644)
+	cleanIndex(c.Index)
+	if l, _ := filepath.Glob(filepath.Join(c.Index, "*")); len(files) != int(n) || len(l) != 1 {
+		t.Error(len(files), "answers,", len(l), "files after the cleaning")
+	}
+	c.Sheets(t.Context(), area)
+	c.Fresh = true
+	if c.Sheets(t.Context(), area); asked.Load() != 3*n {
+		t.Error("an update used the kept answers:", asked.Load(), n)
 	}
 }

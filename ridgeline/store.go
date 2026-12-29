@@ -44,7 +44,7 @@ func TilesIn(b Bounds) (o []TileID) {
 
 // Options limits the memory of a Store. A zero selects the default.
 type Options struct {
-	CacheMB  int // decoded blocks shared by all cursors; default 64, negative disables the cache. Sketches use up to half of it more
+	CacheMB  int // decoded blocks shared by all cursors; default 128, negative disables the cache. Sketches use up to half of it more
 	MaxTiles int // tiles kept open while idle; default 32
 }
 
@@ -85,7 +85,7 @@ func Open(dir string, o Options) (*Store, error) {
 		return nil, fmt.Errorf("ridgeline: %s is not a directory", dir)
 	}
 	if o.CacheMB == 0 {
-		o.CacheMB = 64
+		o.CacheMB = 128
 	}
 	if o.MaxTiles <= 0 {
 		o.MaxTiles = 32

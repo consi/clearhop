@@ -2,6 +2,7 @@
 package area
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -151,6 +152,7 @@ func (m *Map) ParseArea(s string) (*Area, error) {
 		return &Area{Key: fmt.Sprintf("bbox:%.0f,%.0f,%.0f,%.0f", b.MinE, b.MinN, b.MaxE, b.MaxN), Name: fmt.Sprintf("%.1f × %.1f km box", (b.MaxE-b.MinE)/1e3, (b.MaxN-b.MinN)/1e3), Bounds: b, m: m}, nil
 	}
 	if at, rad, ok := cutLast(low, "+"); ok && strings.ContainsAny(at, "0123456789") {
+		at, _, _ = cutLast(s, "+") // an error shows the text as the user wrote it
 		p, err := ParsePoint(at)
 		if err != nil {
 			return nil, err
@@ -201,6 +203,10 @@ func (m *Map) ParseArea(s string) (*Area, error) {
 		hit = exact
 	}
 	switch {
+	case len(hit) == 0 && kind == "" && locator.MatchString(strings.ToUpper(s)):
+		return nil, fmt.Errorf("area %q: a locator needs a radius, for example %s+15km", s, s)
+	case len(hit) == 0 && kind == "" && fixLocator(s) != "":
+		return nil, fmt.Errorf("area %q: %s. It also needs a radius: %s+15km", s, wrongLocator(s), fixLocator(s))
 	case len(hit) == 0:
 		return nil, fmt.Errorf("area %q: nothing found; try \"clearhop doctor areas %s\"", s, q)
 	case len(hit) > 1:
@@ -208,10 +214,43 @@ func (m *Map) ParseArea(s string) (*Area, error) {
 		for _, x := range hit[:min(6, len(hit))] {
 			l = append(l, fmt.Sprintf("  %-22s %s (%s)", x.Key, x.Name, x.Parent))
 		}
-		return nil, fmt.Errorf("area %q: %d matches, use one of these keys:\n%s", s, len(hit), strings.Join(l, "\n"))
+		return nil, &manyError{fmt.Sprintf("area %q: %d matches, use one of these keys:\n%s", s, len(hit), strings.Join(l, "\n"))}
 	}
 	_, code, _ := strings.Cut(hit[0].Key, ":")
 	return m.byCode(hit[0].Key, hit[0].Name+" "+hit[0].Kind, code)
+}
+
+// manyError tells that a name has more than one match.
+type manyError struct{ text string }
+
+func (e *manyError) Error() string { return e.text }
+
+// mostWords is the largest number of arguments that ParseAreas joins to one name, such as "municipality: Nowe Miasto nad Pilica".
+const mostWords = 6
+
+// ParseAreas reads the arguments of a command. A name with spaces needs no quotes: the longest sequence of arguments that is a
+// name or a circle is one area. So "Strzelce Opolskie" is the town, and not Strzelce and the voivodeship.
+func (m *Map) ParseAreas(args []string) (o []*Area, err error) {
+	for i := 0; i < len(args); {
+		var a *Area
+		n := min(mostWords, len(args)-i)
+		for ; n > 1; n-- {
+			var many *manyError
+			if a, err = m.ParseArea(strings.Join(args[i:i+n], " ")); err == nil {
+				break
+			} else if errors.As(err, &many) {
+				return nil, err
+			}
+		}
+		if n == 1 {
+			if a, err = m.ParseArea(args[i]); err != nil {
+				return nil, err
+			}
+		}
+		o = append(o, a)
+		i += n
+	}
+	return o, nil
 }
 
 func (m *Map) byCode(key, name, code string) (*Area, error) {

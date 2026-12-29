@@ -100,9 +100,9 @@ export function App() {
       a: a(), b: b(), loose: tool() === 'a' || tool() === 'b', state: r && !error() ? verdict(r) : 'none', hover: hover(),
       worst: r && r.clearance < 0.6 ? r.worst / (r.distance * 1000) : undefined,
     };
-    const marks = sector.marks(), views = sector.views(), opacity = sector.set.opacity, aiming = sector.aiming() || tool() === 'a' || tool() === 'b';
+    const marks = sector.marks(), views = sector.views(), opacity = sector.set.opacity, paint = sector.paint(), aiming = sector.aiming() || tool() === 'a' || tool() === 'b';
     if (!map) return; // the values are read above, so this runs again when they change
-    map.sector = marks && { marks, views, opacity };
+    map.sector = marks && { marks, views, opacity, paint };
     map.aiming = aiming;
     map.link = link;
     map.redraw();
@@ -209,6 +209,7 @@ export function App() {
         pointer(at) {
           pointer = at;
           if (climateId() !== 'off') setUnder(at);
+          sector.point(at);
           if (at) {
             if (tool() === 'b') setB(at);
             ask();
@@ -216,6 +217,7 @@ export function App() {
         },
         click(at) {
           pointer = at;
+          sector.point(at);
           ask();
           if (sector.open()) sector.click(at);
           else if (tool() === 'a') place('a', at);
@@ -384,6 +386,7 @@ export function App() {
     const m = scale() * 110, k = 10 ** Math.floor(Math.log10(m)), v = [5, 2, 1].map((q) => q * k).find((q) => q <= m)!;
     return { width: v / scale(), text: v >= 1000 ? `${v / 1000} km` : `${v} m` };
   });
+  const minus = (v: number) => v.toFixed(1).replace('-', '\u2212');
   const megabytes = (v: number) => (v < 1e6 ? `${Math.round(v / 1e3)} KB` : `${(v / 1e6).toFixed(1)} MB`);
   const waiting = () => {
     const s = state();
@@ -522,10 +525,10 @@ export function App() {
             setRadio({ a: y, b: x });
           })} />
       </Show>
-      <Show when={result()}>{(r) => <Profile result={r()} ghz={radio.ghz} theme={theme()} hover={hover()} onHover={setHover} />}</Show>
+      <Show when={result()}>{(r) => <Profile result={r()} ghz={radio.ghz} bare={radio.trees === 'none'} theme={theme()} hover={hover()} onHover={setHover} />}</Show>
 
       <Show when={sector.open()}><SectorPanel s={sector} /></Show>
-      <Show when={client()}>{(r) => <Profile result={r()} ghz={sector.ghzOf(sector.selected())} theme={theme()} hover={hover()} onHover={setHover} />}</Show>
+      <Show when={client()}>{(r) => <Profile result={r()} ghz={sector.ghzOf(sector.selected())} bare={sector.set.trees === 'none'} theme={theme()} hover={hover()} onHover={setHover} />}</Show>
 
       <Frame id="zoom" name="the zoom buttons" class="zoom" label="Zoom">
         {(t) => <>
@@ -547,6 +550,7 @@ export function App() {
                 <Show when={v().class}><span>{v().class}</span></Show>
                 <span class="extra">±{v().sigma.toFixed(2)} m, {v().survey}</span>
               </Show>
+              <Show when={sector.probe()}>{(q) => <span>{minus(q().signal)} dBm, SNR {minus(q().snr)} dB</span>}</Show>
               <span class="extra">{v().unit}</span>
               <span class="position">{v().lat.toFixed(5)}, {v().lon.toFixed(5)}</span>
             </span>

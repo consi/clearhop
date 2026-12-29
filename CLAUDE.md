@@ -56,6 +56,8 @@ RF planner for Poland: links and sector coverage from 30 MHz to 100 GHz, on open
 - Each tile is compared with its source raster, then it replaces the old file in one step. So `doctor` can work while the server runs. The server finds the changes without a restart.
 - Export files (`.rlef`) are in chapter 12 of FORMAT.md. Never use a part before its checksum is correct, and decode each tile completely before it goes into the store.
 - An imported area has tiles but no sheets in the catalog (`AreaEntry.Import`). `Catalog.Jobs` must keep its blocks when other areas change the same tile.
+- `ParseAreas` reads the arguments of a command: the longest sequence of words that is a name or a circle is one area. Do not read the arguments one by one.
+- The answers of the sheet index stay in `cache/index` for a day (`Client.Index`), so a second `--dry-run` or a stopped `fetch` does not ask again. `update` and `--force` always ask.
 - The installer deletes the downloads of a sheet after the conversion, and files for later tiles stop at `maxAhead`. `Installer.Needs` calculates the largest disk use from the same rules, so change them together.
 - The GUGiK server gives approximately 1 MB/s in total, with any number of connections.
 
@@ -71,7 +73,7 @@ RF planner for Poland: links and sector coverage from 30 MHz to 100 GHz, on open
 
 ## Calculations
 
-- Trees: the loss is the smaller one of two ways. Over the trees: diffraction with the trees as obstacles. Through the trees: diffraction without them, plus P.833 for the length of the path in the crowns. Without land cover, all obstacles are solid.
+- Trees: the loss is the smaller one of two ways. Over the trees: diffraction with the trees as obstacles. Through the trees: diffraction without them, plus P.833 for the length of the path in the crowns. Without land cover, all obstacles are solid. `Radio.Trees` can also make all trees solid or ignore them, and `Result.Bare` is the clearance without them.
 - The sea is found from water at sea level. Coastal zones know only the coast on the path.
 - All antennas become a `link.Pattern`. In it, vertical angles are positive downward, as in MSI files. NSMA files are positive upward. An MSI gain without a unit is in dBd.
 
@@ -84,10 +86,13 @@ RF planner for Poland: links and sector coverage from 30 MHz to 100 GHz, on open
 - The server sends only the path loss and the elevation for isotropic antennas (`web/cover.go`). The browser adds the antenna, power and threshold in a shader, so a turn of the antenna needs no calculation.
 - A plan has many sectors. `Coverage` has one `Grid` for each different path loss, and sectors on the same mast share it. The shader keeps the largest margin of all sectors (`gl.MAX`) and then paints the classes. `coverGrid.join` does the same for files, and `TestPlan` compares it with links.
 - Drafts (`off`) keep their grids in the browser, but nothing else uses them.
-- The formula for azimuth, tilt and skew is in `link.Mounted` and in `map/coverage.ts` (shader and `shares`). Change all of them together. The colours of the classes are in `coverage.ts` and `export.go`. `TestSector` compares the map, the export and `link.Evaluate`.
+- The formula for azimuth, tilt and skew is in `link.Mounted` and in `map/coverage.ts` (shader and `shares`). Change all of them together. The colours of the classes are in `palette.ts` and `export.go`, and the rules of the smooth scales are in `palette.ts` and `paint.go`. `TestSector` compares the map, the export and `link.Evaluate`.
 - The profile of each path has 800 samples for the usual map, 2000 for a detail map (after a zoom) and 3000 for a file. If they would be 4 m apart or more, the profile comes from sketches (`ridgeline/sketch.go`) with a sample each 4 m. Do not use larger distances: they miss obstacles, and the result is up to 4 dB too good.
 - Grids with a different number of samples must not mix, because the errors are different. The steps of detail maps are the usual step divided by 2, 4, 8 and so on, so the server uses places again.
 - The browser keeps the finished detail maps of each `Grid` up to `MOST_PLACES`, and `Coverage.recall` shows one again after a zoom or a movement. The session on the server keeps its last grids too, so a new detail map calculates only new places.
+- The shader changes the largest margin, signal or signal-to-noise ratio to a number from 1 to 255, and `Paint.ramp` has the colours. `Coverage.probe` reads the same maps for the values under the pointer.
+- A complete map decides where the data ends. Do not show a coarser map there, because its large places go over the edge.
+- `link.Cover` calculates squares of 4 to 8 places, not complete rows. Neighbouring paths use the same blocks, so each block is decoded few times. Measure long maps (15 km) after a change here.
 - Rooms in `web.Server` limit the calculations at the same time. The first coarse map has its own room, so it does not wait for the long calculations of other users. A call that waits sends the progress -1.
 
 ## Release

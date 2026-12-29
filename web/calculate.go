@@ -147,6 +147,7 @@ type linkQuery struct {
 	Noise        string  `json:"noise"` // place of the receivers, for frequencies below 1 GHz: quiet, rural, residential or city
 	Model        string  `json:"model"`
 	Time         float64 `json:"time"`   // percent of the year, for p1812 and p2001
+	Trees        string  `json:"trees"`  // model, solid or none, see link.Trees
 	Sector       *sector `json:"sector"` // the antenna of A, if it does not point at B
 }
 
@@ -184,6 +185,7 @@ type linkResult struct {
 	Margin       float64    `json:"margin"`    // of the weaker direction
 	Up           float64    `json:"up"`        // received at A, dBm
 	Clearance    float64    `json:"clearance"` // 1 = the first Fresnel zone is free
+	Bare         float64    `json:"bare"`      // the clearance without trees
 	Worst        float64    `json:"worst"`     // position of the smallest clearance, m
 	Unknown      float64    `json:"unknown"`   // part of the path without data
 	Sigma        float64    `json:"sigma"`
@@ -214,8 +216,17 @@ const (
 )
 
 // radio reads the settings that all calculations have.
-func (s *Server) radio(ghz float64, polarization, noise, model string, time float64) (r link.Radio, err error) {
+func (s *Server) radio(ghz float64, polarization, noise, model string, time float64, trees string) (r link.Radio, err error) {
 	r = link.Radio{GHz: ghz, Time: time}
+	switch trees {
+	case "", "model":
+	case "solid":
+		r.Trees = link.SolidTrees
+	case "none":
+		r.Trees = link.NoTrees
+	default:
+		return r, fmt.Errorf("unknown value %q for the trees", trees)
+	}
 	switch noise {
 	case "quiet":
 		r.Env = propagation.QuietRural
@@ -258,7 +269,7 @@ func (s *Server) link(ctx context.Context, q linkQuery) (*linkResult, error) {
 	defer c.Close()
 	o := &linkResult{
 		Distance: v.Distance, Azimuth: [2]float64{v.AzimuthAB, v.AzimuthBA}, Tilt: [2]float64{v.TiltAB, v.TiltBA}, Height: [2]float64{v.HeightA, v.HeightB},
-		Received: v.AB.Received, Threshold: v.AB.Threshold, Margin: math.Min(v.AB.Margin, v.BA.Margin), Up: v.BA.Received, Clearance: v.Clearance, Worst: v.Worst.Dist, Unknown: v.Unknown, Sigma: v.Sigma,
+		Received: v.AB.Received, Threshold: v.AB.Threshold, Margin: math.Min(v.AB.Margin, v.BA.Margin), Up: v.BA.Received, Clearance: v.Clearance, Bare: v.Bare, Worst: v.Worst.Dist, Unknown: v.Unknown, Sigma: v.Sigma,
 		FreeSpace: v.Loss.FreeSpace, Diffraction: v.Loss.Diffraction, Foliage: v.Loss.Foliage, Gas: v.Loss.Gas, ModelLoss: v.Loss.Model, Trees: v.Loss.Trees,
 		Rain: v.RainOutage, Fade: v.FadeOutage, Availability: v.Availability, Radius: v.Radius,
 	}
@@ -273,13 +284,13 @@ func (s *Server) link(ctx context.Context, q linkQuery) (*linkResult, error) {
 func (s *Server) evaluate(ctx context.Context, q linkQuery) (*link.Result, *ridgeline.Cursor, error) {
 	from, e1 := q.A.site("A")
 	to, e2 := q.B.site("B")
-	if err := errors.Join(e1, e2, limit{"bandwidth", q.MHz, .001, 10000}.check(), limit{"signal-to-noise ratio", q.SNR, -30, 60}.check()); err != nil {
+	if err := errors.Join(e1, e2, limit{"bandwidth", q.MHz, .0001, 10000}.check(), limit{"signal-to-noise ratio", q.SNR, -30, 60}.check()); err != nil {
 		return nil, nil, err
 	}
 	if from.Point.Dist(to.Point) > maxDistance {
 		return nil, nil, fmt.Errorf("the path is longer than %g km", maxDistance/1000)
 	}
-	r, err := s.radio(q.GHz, q.Polarization, q.Noise, q.Model, q.Time)
+	r, err := s.radio(q.GHz, q.Polarization, q.Noise, q.Model, q.Time, q.Trees)
 	if err != nil {
 		return nil, nil, err
 	}

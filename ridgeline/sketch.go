@@ -93,7 +93,20 @@ func (c *Cursor) loadSketch(r *tile, k int) (*sketch, error) {
 		b = c.st.cache.peek(r, k)
 	}
 	s := &sketch{base: b.Terrain(BlockSize/2, BlockSize/2)}
-	west, north := float64(r.e0)+float64(k%r.w*BlockSize), float64(r.n0)-float64(k/r.w*BlockSize)
+	class, err := c.bandBlock(r, k, LandCover)
+	hasClass := err == nil
+	if err != nil && !errors.Is(err, ErrNoData) {
+		return nil, err
+	}
+	var density bandCells
+	hasDensity := false
+	if b.mode > 0 { // only objects need the density
+		density, err = c.bandBlock(r, k, TreeDensity)
+		hasDensity = err == nil
+		if err != nil && !errors.Is(err, ErrNoData) {
+			return nil, err
+		}
+	}
 	for i := range s.terrain {
 		x, y := i%sketchSide*SketchStep+SketchStep/2, i/sketchSide*SketchStep+SketchStep/2
 		s.class[i], s.density[i] = noClass, noDensity
@@ -102,22 +115,17 @@ func (c *Cursor) loadSketch(r *tile, k int) (*sketch, error) {
 		}
 		t := b.Terrain(x, y)
 		s.terrain[i], s.above[i], s.object[i] = int16(max(math.MinInt16, min(math.MaxInt16, t-s.base))), uint16(min(math.MaxUint16, max(0, b.Surface(x, y)-t))), uint16(min(math.MaxUint16, b.Obstacle(x, y)))
-		p := Point{west + float64(x), north - float64(y)}
-		v, err := c.BandAt(LandCover, p)
-		if err == nil {
-			s.class[i] = uint8(v)
-		} else if !errors.Is(err, ErrNoData) {
-			return nil, err
+		if hasClass {
+			s.class[i] = uint8(class.at(x, y))
 		}
-		if s.object[i] == 0 {
-			continue // only objects need the density
+		if !hasDensity || s.object[i] == 0 {
+			continue
 		}
-		d, err := c.densityIn(b, p)
-		if err == nil {
-			s.density[i] = uint8(math.Round(d * 254))
-		} else if !errors.Is(err, ErrNoData) {
-			return nil, err
+		d := b.density(x, y)
+		if v := density.at(x, y); v != DensityFromObstacles {
+			d = float64(v) / densityLevels
 		}
+		s.density[i] = uint8(math.Round(d * 254))
 	}
 	if c.st.sketch != nil {
 		c.st.sketch.put(r, k, s)

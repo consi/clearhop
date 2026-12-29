@@ -41,7 +41,7 @@ func FirstFresnel(d1, d, freqGHz float64) float64 {
 	if d <= 0 {
 		return 0
 	}
-	return 17.32 * math.Sqrt(math.Max(0, d1*(d-d1))/1e3/d/freqGHz)
+	return 17.32 * math.Sqrt(max(0, d1*(d-d1))/1e3/d/freqGHz)
 }
 
 // Clearance is the result of Cursor.Clearance.

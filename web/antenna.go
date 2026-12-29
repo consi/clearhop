@@ -23,17 +23,17 @@ type antenna struct {
 
 func newAntenna(p *link.Pattern) antenna {
 	a := antenna{Name: p.Name, Peak: round(p.Peak, 2)}
-	pack := func(c *[360]float64) (b []byte, width int) {
-		for _, v := range c {
+	pack := func(c *[360]float64, front bool) (b []byte, width int) {
+		for i, v := range c {
 			b = append(b, byte(math.Max(0, math.Min(255, math.Round(v/cutStep)))))
-			if v <= 3.01 {
+			if v <= 3.01 && (!front || i <= 90 || i >= 270) {
 				width++
 			}
 		}
 		return
 	}
-	a.H, a.Width = pack(&p.H)
-	a.V, a.Elevation = pack(&p.V)
+	a.H, a.Width = pack(&p.H, false)
+	a.V, a.Elevation = pack(&p.V, true)
 	return a
 }
 
@@ -46,8 +46,8 @@ func (a *antenna) pattern(peak float64) *link.Pattern {
 }
 
 func typicalAntennas() (o []antenna) {
-	for _, s := range link.Shapes {
-		o = append(o, newAntenna(s.Pattern(s.String())))
+	for _, p := range link.Typical() {
+		o = append(o, newAntenna(p))
 	}
 	return
 }

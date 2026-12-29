@@ -44,7 +44,7 @@ The browser sends `{"id", "method", "params"}`. The server answers `{"id", "resu
 | `link` | Sites and radio, see `linkQuery` | Budget and profile, see `linkResult` |
 | `antennas` | - | Typical antennas |
 | `antenna` | `text` and `name` of a file: MSI Planet or NSMA WG16.99.050 | One antenna |
-| `cover` | Place, heights, radius, frequency, model, see `coverQuery` | Messages of type 3, then the step and the time |
+| `cover` | Place, heights, radius, frequency, model, trees, see `coverQuery` | Messages of type 3, then the step and the time |
 | `detail` | As `cover`, with `window` (west, south, east, north) and `step` in m | Messages of type 3 with pass 3 |
 | `stop` | - | No answer. The calculations of `cover` and `detail` stop |
 | `export` | See below | `url`, `name` and `size` of the file |
@@ -52,6 +52,8 @@ The browser sends `{"id", "method", "params"}`. The server answers `{"id", "resu
 | `climate` | - | Rain, k-factor and fading on a grid, see `climateGrid` |
 
 An antenna has the name, the gain in dBi, two beam widths, and the cuts `h` and `v`. A cut is base64 with one byte for each degree: the loss in steps of 0.2 dB. In `h`, angles are positive to the right. In `v`, they are positive downward.
+
+In `link`, `cover` and `export`, `trees` is `model` (over the trees or through them), `solid` or `none`.
 
 The browser asks for the sectors of a plan one after the other. Sectors with the same place, height, radius, frequency and polarization need only one map. A new `cover` or `detail` stops the last one, which then gets the error "replaced". A new `cover` also stops the detail map.
 
@@ -64,6 +66,6 @@ The server also sends `{"event": "state"}` at the start and after each change: v
 The method `export` has `format` and one of these:
 
 - `link`, as in the method `link`: `kml`, `csv` or `geojson`.
-- `cover`, see `exportQuery`: `kmz`, `tif`, `png` or `csv`. It has a list of `sectors`, and each place gets the values of the sector with the largest margin. `step` is the resolution in m, and `window` limits the area.
+- `cover`, see `exportQuery`: `kmz`, `tif`, `png` or `csv`. It has a list of `sectors`, and each place gets the values of the sector with the largest margin. `step` is the resolution in m, and `window` limits the area. `paint` is the scale of `kmz` and `png`: `mode` is `classes`, `margin`, `signal` or `snr`, and `stops` has the colours from low to high, each with `at` and `color`. With a smooth scale, each place has the sector with the largest value of this scale.
 
 The calculation can need some minutes. The answer has an address under `/files/`. The browser gets the file there with `GET`, one time, in five minutes.

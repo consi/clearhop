@@ -26,6 +26,18 @@ func (m Model) String() string {
 	return [...]string{"budget", "P.1812", "P.2001"}[min(m, P2001)]
 }
 
+// Trees selects what the trees do. The calculation knows them only from the land cover, so without it all objects are solid.
+type Trees uint8
+
+const (
+	// RealTrees uses the smaller loss of two ways: over the trees as obstacles, or through them with the loss of P.833.
+	RealTrees Trees = iota
+	// SolidTrees are obstacles, as the ground and the buildings.
+	SolidTrees
+	// NoTrees calculates as if there were no trees.
+	NoTrees
+)
+
 // ErrNoClimate tells that a calculation needs the climate file.
 var ErrNoClimate = errors.New("there is no climate data")
 
@@ -68,7 +80,7 @@ type bands struct{ class, density float32 }
 func (e *engine) ground(i int, p ridgeline.Point) (class ridgeline.Class, known bool, density float64, err error) {
 	if len(e.bands) > 0 {
 		b := e.bands[i]
-		return ridgeline.Class(max(0, b.class)), b.class >= 0, math.Max(0, float64(b.density)), nil
+		return ridgeline.Class(max(0, b.class)), b.class >= 0, max(0, float64(b.density)), nil
 	}
 	v, err := e.c.BandAt(ridgeline.LandCover, p)
 	if errors.Is(err, ridgeline.ErrNoData) {
@@ -114,10 +126,10 @@ func (e *engine) scan(p []ridgeline.Sample, tx, rx float64) (trees float64, insi
 		e.soft[i] = true
 		part := 1.
 		if f > 0 {
-			part = math.Min(1, (s.Surface-ray+f)/(2*f))
+			part = min(1, (s.Surface-ray+f)/(2*f))
 		}
 		trees += part * cover * (p[i+1].Dist - p[i-1].Dist) / 2
-		if s.Surface > ray && math.Min(s.Dist, d-s.Dist) <= siteRange {
+		if s.Surface > ray && min(s.Dist, d-s.Dist) <= siteRange {
 			inside = true
 		}
 	}
@@ -166,6 +178,9 @@ func (e *engine) loss(ctx context.Context, p []ridgeline.Sample, tx, rx, gainTX,
 	if err != nil {
 		return o, err
 	}
+	if e.r.Trees != RealTrees {
+		trees = 0
+	}
 	o.Trees = trees
 	excess := func(through bool) (float64, error) {
 		if err := ctx.Err(); err != nil {
@@ -178,7 +193,7 @@ func (e *engine) loss(ctx context.Context, p []ridgeline.Sample, tx, rx, gainTX,
 		v, err := e.model(p, tx, rx, gainTX, gainRX)
 		return v - o.FreeSpace, err
 	}
-	over, err := excess(false)
+	over, err := excess(e.r.Trees == NoTrees)
 	if err != nil {
 		return o, err
 	}

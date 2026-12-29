@@ -64,12 +64,16 @@ func encodeSigma(cm float64) uint8 {
 	}
 	return uint8(math.Max(0, math.Min(254, math.Ceil(16*math.Log2(math.Max(cm, 1))-1e-9))))
 }
-func decodeSigma(c uint8) float64 {
-	if c == 255 {
-		return math.Inf(1)
+func decodeSigma(c uint8) float64 { return sigmas[c] }
+
+// sigmas has the values of all codes, because each sample of a profile needs one.
+var sigmas = func() (o [256]float64) {
+	for i := range o {
+		o[i] = math.Exp2(float64(i) / 16)
 	}
-	return math.Exp2(float64(c) / 16)
-}
+	o[255] = math.Inf(1)
+	return
+}()
 
 func (z *sourceMap) id(k, x, y int) uint8 {
 	if z.b[k] != noSecond && z.mask[k]>>(y>>3*8+x>>3)&1 == 1 {

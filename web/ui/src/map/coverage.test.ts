@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { Coverage } from './coverage.ts';
+import { Coverage, type SectorView } from './coverage.ts';
 import type { Patch } from './types.ts';
 
 const gl = { deleteTexture() {} } as unknown as WebGL2RenderingContext;
@@ -63,4 +63,37 @@ test('the memory has a limit, and the last used maps stay', () => {
   }
   assert.ok(!c.recall(gl, 'a', 20100, 9600, 20400, 9900, 1), 'the oldest one is gone');
   assert.ok(c.recall(gl, 'a', 49100, 9600, 49400, 9900, 1));
+});
+
+/** a sector in the centre of the maps of setup, and a complete map with one loss */
+function flat(c: Coverage, id: number, pass: number, step: number, loss: (i: number) => number) {
+  const size = 10000 / step + 1, data = new Uint8Array(2 * size * size);
+  for (let i = 0; i < size * size; i++) data.set([loss(i), 128], 2 * i);
+  if (pass === 0) c.expect(id, 'a', 5000);
+  c.add(gl, { id, pass, west: 0, north: 10000, step, noise: 0, width: size, height: size, first: 0, rows: size, data } as Patch);
+}
+const sector: SectorView = {
+  id: 's1', key: 'a', e: 5000, n: 5000, azimuth: 0, tilt: 0, skew: 0, edge: false, budget: 100, threshold: -90, snr: 10, extra: 3,
+  antenna: { name: '', peak: 0, width: 90, elevation: 360, h: Uint8Array.from({ length: 360 }, (_, i) => (i > 90 && i < 270 ? 100 : 0)), v: new Uint8Array(360) },
+};
+
+test('the probe has the values of the client', () => {
+  const c = new Coverage();
+  flat(c, 1, 0, 100, () => 51); // 80 dB
+  const p = c.probe([sector], 'classes', 5000, 7000)!;
+  assert.deepEqual([p.margin, p.signal, p.snr].map(Math.round), [20, -67, 33]);
+  assert.equal(Math.round(c.probe([sector], 'classes', 5000, 3000)!.margin), 0, 'behind the antenna');
+  assert.equal(c.probe([sector], 'classes', 5000, 10500), undefined);
+  // a sector with more margin, and one with more signal
+  const loud = { ...sector, id: 's2', budget: 95, threshold: -70 };
+  assert.equal(c.probe([sector, loud], 'margin', 5000, 7000)!.id, 's1');
+  assert.equal(c.probe([sector, loud], 'signal', 5000, 7000)!.id, 's2');
+});
+
+test('a complete map decides where the data ends', () => {
+  const c = new Coverage();
+  flat(c, 1, 0, 400, () => 51);
+  flat(c, 1, 2, 100, (i) => (i % 101 > 60 ? 0 : 51));
+  assert.ok(c.probe([sector], 'classes', 5500, 6000));
+  assert.equal(c.probe([sector], 'classes', 6500, 6000), undefined);
 });

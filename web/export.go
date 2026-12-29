@@ -41,6 +41,7 @@ type exportQuery struct {
 		Clients    []clientSite `json:"clients"`
 		Window     *[4]float64  `json:"window"` // only this part of the map
 		Step       float64      `json:"step"`   // m between places; 0 = as in the usual map
+		Paint      paint        `json:"paint"`  // the colours of a picture
 	} `json:"cover"`
 }
 
@@ -57,6 +58,7 @@ type sectorSite struct {
 	Gain         float64  `json:"gain"`  // dBi
 	Power        float64  `json:"power"` // dBm
 	Loss         float64  `json:"loss"`  // dB
+	SNR          float64  `json:"snr"`   // that the threshold includes, dB
 }
 
 const mostSectors = 100 // in a file
@@ -180,7 +182,8 @@ func (q *session) exportFile(ctx context.Context, id int, p exportQuery) (file, 
 	return file{}, fmt.Errorf("unknown format %q", p.Format)
 }
 
-// coverGrid is the power at the clients, in dBm, from the sector with the largest margin. NaN = outside the circles or no data.
+// coverGrid is the power at the clients, in dBm, from the sector with the largest margin. A picture with a smooth scale has the
+// sector with the largest value of this scale. NaN = outside the circles or no data.
 type coverGrid struct {
 	w, h      int
 	west, top float64 // the first point
@@ -188,8 +191,13 @@ type coverGrid struct {
 	v         []float32
 	best      []uint8   // the sector of each place
 	need      []float64 // for each sector: dBm at the client, for the weaker direction
+	base      []float64 // for each sector: the power minus this is the value that selects the best sector
+	paint     *paint    // the scale of a picture; nil = the classes of the margin
 	names     []string  // of the sectors
 }
+
+// value returns the value of a place on the scale.
+func (g *coverGrid) value(i int) float64 { return float64(g.v[i]) - g.base[g.best[i]] }
 
 // margin returns the margin of a place in dB.
 func (g *coverGrid) margin(i int) float64 { return float64(g.v[i]) - g.need[g.best[i]] }
@@ -215,6 +223,12 @@ func (q *session) coverGrid(ctx context.Context, id int, p exportQuery) (*coverG
 		list   []int // sectors
 	}
 	g := &coverGrid{step: c.Step}
+	if err := c.Paint.check(); err != nil {
+		return nil, err
+	}
+	if c.Paint.smooth() && (p.Format == "png" || p.Format == "kmz") {
+		g.paint = &c.Paint
+	}
 	var groups []*group
 	var all ridgeline.Bounds
 	places := 0.
@@ -223,6 +237,13 @@ func (q *session) coverGrid(ctx context.Context, id int, p exportQuery) (*coverG
 			return nil, err
 		}
 		g.need = append(g.need, x.Threshold+math.Max(0, x.Power-c.ClientDBm))
+		base := g.need[i]
+		if g.paint != nil && g.paint.Mode == "signal" {
+			base = 0
+		} else if g.paint != nil && g.paint.Mode == "snr" {
+			base = x.Threshold - x.SNR
+		}
+		g.base = append(g.base, base)
 		g.names = append(g.names, x.Name)
 		k := c.coverQuery
 		k.Site, k.Height, k.Radius, k.GHz, k.Polarization = x.Site, x.Height, x.Radius, x.GHz, x.Polarization
@@ -295,7 +316,7 @@ func (g *coverGrid) join(loss *lossGrid, sector int, s sectorSite, budget float6
 						continue
 					}
 					v += budget + a.Gain(math.Atan2(e-s.Site[0], n-s.Site[1])*180/math.Pi-s.Sector.Azimuth, angle)
-					if k := j*g.w + i; math.IsNaN(float64(g.v[k])) || v-g.need[sector] > g.margin(k) {
+					if k := j*g.w + i; math.IsNaN(float64(g.v[k])) || v-g.base[sector] > g.value(k) {
 						g.v[k], g.best[k] = float32(v), uint8(sector)
 					}
 				}
@@ -390,8 +411,11 @@ var coverColors = []struct {
 	c    color.NRGBA
 }{{20, "20 dB or more", color.NRGBA{0x5b, 0x2a, 0x86, 170}}, {10, "10 to 20 dB", color.NRGBA{0xd0, 0x41, 0x7e, 160}}, {0, "0 to 10 dB", color.NRGBA{0xf7, 0xa5, 0x41, 160}}}
 
-// class returns the colour index of a place in coverPalette.
+// class returns the colour index of a place in the palette.
 func (g *coverGrid) class(place int) uint8 {
+	if g.paint != nil {
+		return g.paint.index(g.value(place))
+	}
 	for i, l := range coverColors {
 		if g.margin(place) >= l.from {
 			return uint8(i + 1)
@@ -400,7 +424,10 @@ func (g *coverGrid) class(place int) uint8 {
 	return 0 // also for NaN
 }
 
-func coverPalette() color.Palette {
+func (g *coverGrid) palette() color.Palette {
+	if g.paint != nil {
+		return g.paint.palette()
+	}
 	p := color.Palette{color.NRGBA{}}
 	for _, l := range coverColors {
 		p = append(p, l.c)
@@ -428,7 +455,7 @@ const projection = `PROJCS["ETRF2000-PL / CS92",GEOGCS["ETRF2000-PL",DATUM["D_ET
 
 // picture makes an image with a world file, so map programs know its place.
 func (g *coverGrid) picture() (file, error) {
-	m := image.NewPaletted(image.Rect(0, 0, g.w, g.h), coverPalette())
+	m := image.NewPaletted(image.Rect(0, 0, g.w, g.h), g.palette())
 	for i := range g.v {
 		m.Pix[i] = g.class(i)
 	}
@@ -490,7 +517,7 @@ func (g *coverGrid) kmz(q exportQuery) (file, error) {
 		}
 	}
 	nx, ny := g.w*3/2, g.h*3/2
-	m := image.NewPaletted(image.Rect(0, 0, nx, ny), coverPalette())
+	m := image.NewPaletted(image.Rect(0, 0, nx, ny), g.palette())
 	for y := range ny {
 		for x := range nx {
 			p := ridgeline.FromLatLon(high[0]-(float64(y)+.5)/float64(ny)*(high[0]-low[0]), low[1]+(float64(x)+.5)/float64(nx)*(high[1]-low[1]))
@@ -507,11 +534,21 @@ func (g *coverGrid) kmz(q exportQuery) (file, error) {
 	c := q.Cover
 	var b strings.Builder
 	b.WriteString(kmlStart + "<name>Coverage</name>\n")
-	legend := ""
-	for _, l := range coverColors {
-		legend += fmt.Sprintf(`<font color="#%02x%02x%02x">&#9632;</font> margin %s<br/>`, l.c.R, l.c.G, l.c.B, l.name)
+	legend, title := "", "Margin"
+	if g.paint == nil {
+		for _, l := range coverColors {
+			legend += fmt.Sprintf(`<font color="#%02x%02x%02x">&#9632;</font> margin %s<br/>`, l.c.R, l.c.G, l.c.B, l.name)
+		}
+	} else {
+		unit := "dB"
+		if title = map[string]string{"signal": "Signal", "snr": "Signal to noise", "margin": "Margin"}[g.paint.Mode]; g.paint.Mode == "signal" {
+			unit = "dBm"
+		}
+		for _, s := range slices.Backward(g.paint.Stops) {
+			legend += fmt.Sprintf(`<font color="%s">&#9632;</font> %g %s<br/>`, s.Color, s.At, unit)
+		}
 	}
-	fmt.Fprintf(&b, "<GroundOverlay><name>Margin</name><description><![CDATA[%s]]></description><Icon><href>coverage.png</href></Icon><LatLonBox><north>%.8f</north><south>%.8f</south><east>%.8f</east><west>%.8f</west></LatLonBox></GroundOverlay>\n", legend, high[0], low[0], high[1], low[1])
+	fmt.Fprintf(&b, "<GroundOverlay><name>"+title+"</name><description><![CDATA[%s]]></description><Icon><href>coverage.png</href></Icon><LatLonBox><north>%.8f</north><south>%.8f</south><east>%.8f</east><west>%.8f</west></LatLonBox></GroundOverlay>\n", legend, high[0], low[0], high[1], low[1])
 	for i, x := range c.Sectors {
 		p, err := x.Site.point()
 		if err != nil {

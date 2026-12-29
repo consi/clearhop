@@ -36,6 +36,7 @@ type Radio struct {
 	Radius    float64 // effective Earth radius in km, 0 = median from the climate
 	Model     Model
 	Time      float64 // P1812 and P2001: percentage of the year in which the loss is not higher; 0 = 50
+	Trees     Trees
 }
 
 func (r *Radio) check() error {
@@ -101,6 +102,7 @@ type Result struct {
 	Profile      []ridgeline.Sample
 	Clearance    float64          // smallest free part of the first Fresnel zone: 1 = all free, 0 = line of sight only, below 0 = blocked
 	Worst        ridgeline.Sample // the point with the smallest clearance
+	Bare         float64          // the clearance without the trees
 	Unknown      float64          // part of the path without data
 	Sigma        float64          // largest terrain error on the path, m
 	Loss         Loss
@@ -131,7 +133,7 @@ func Evaluate(ctx context.Context, c *ridgeline.Cursor, a, b Site, r Radio) (*Re
 	if !p[0].HasData() || !p[n].HasData() {
 		return nil, fmt.Errorf("there is no terrain data at a site: %w", ridgeline.ErrNoData)
 	}
-	o := &Result{Distance: d / 1000, Profile: p, HeightA: p[0].Terrain + a.Height, HeightB: p[n].Terrain + b.Height, Clearance: math.Inf(1)}
+	o := &Result{Distance: d / 1000, Profile: p, HeightA: p[0].Terrain + a.Height, HeightB: p[n].Terrain + b.Height, Clearance: math.Inf(1), Bare: math.Inf(1)}
 	o.AzimuthAB = azimuth(a.Point, b.Point)
 	o.AzimuthBA = math.Mod(o.AzimuthAB+180, 360)
 	mid := a.Point.Lerp(b.Point, .5)
@@ -161,11 +163,20 @@ func Evaluate(ctx context.Context, c *ridgeline.Cursor, a, b Site, r Radio) (*Re
 		}
 		t := s.Dist / d
 		line := o.HeightA + (o.HeightB-o.HeightA)*t - s.Dist*(d-s.Dist)/(2*radius*1000)
-		if f := (line - s.Surface) / ridgeline.FirstFresnel(s.Dist, d, r.GHz); f < o.Clearance {
+		zone := ridgeline.FirstFresnel(s.Dist, d, r.GHz)
+		top := s.Surface
+		if e.soft[i] {
+			top = s.Terrain
+		}
+		o.Bare = math.Min(o.Bare, (line-top)/zone)
+		if r.Trees != NoTrees {
+			top = s.Surface
+		}
+		if f := (line - top) / zone; f < o.Clearance {
 			o.Clearance, o.Worst = f, *s
 		}
 	}
-	o.Clearance = math.Min(o.Clearance, 1)
+	o.Clearance, o.Bare = math.Min(o.Clearance, 1), math.Min(o.Bare, 1)
 	o.Unknown = float64(unknown) / float64(len(p))
 	dir := func(tx, rx *Site, gt, gr float64) Direction {
 		q := Direction{TXGain: gt, RXGain: gr, Threshold: r.Sensitivity()}
