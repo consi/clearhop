@@ -80,7 +80,6 @@ func exportName(id int) string { return fmt.Sprint("export ", id) }
 
 // export makes a file while the user goes on with the map.
 func (q *session) export(ctx, session context.Context, r request) {
-	defer q.end(exportName(r.ID))
 	a := answer{ID: r.ID}
 	var p exportQuery
 	err := json.Unmarshal(r.Params, &p)
@@ -91,6 +90,7 @@ func (q *session) export(ctx, session context.Context, r request) {
 	if ctx.Err() != nil && session.Err() == nil {
 		err = errors.New("canceled")
 	}
+	q.end(exportName(r.ID)) // before the answer, because then the browser can use the number again
 	if err != nil {
 		q.s.failed("export", err)
 		a.Error = err.Error()

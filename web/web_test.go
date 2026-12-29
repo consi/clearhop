@@ -673,3 +673,18 @@ func TestPlan(t *testing.T) {
 		t.Error(p)
 	}
 }
+
+// The end of an export must not stop the next one, also if the browser uses the same number again.
+func TestSameNumber(t *testing.T) {
+	_, address := start(t)
+	c := connect(t, address)
+	b := testTile.Bounds()
+	at := position{b.MinE + 3000, b.MinN + 6000}
+	l := map[string]any{"format": "geojson", "link": linkQuery{A: station{at, 20, 23, 20, 0}, B: station{position{at[0] + 30, at[1]}, 20, 23, 20, 0}, GHz: 5.8, MHz: 40, SNR: 20}}
+	for i := range 3000 {
+		var e exportResult
+		if p := c.call("export", l, &e); p != "" {
+			t.Fatal(i, p)
+		}
+	}
+}
