@@ -14,7 +14,7 @@ import { locate, Position } from './Position.tsx';
 import { recall, remember, sentence } from './store.ts';
 import { left, tasks } from './tasks.ts';
 import { climates, prepareClimate, valueAt, type Climate, type ClimateId } from '../map/climate.ts';
-import { query, usual, verdict, type Radio, type Result } from './link.ts';
+import { query, unpack, usual, verdict, type Radio, type Result } from './link.ts';
 
 interface PointInfo { lat: number; lon: number; terrain?: number; object: number; sigma: number; class?: string; survey?: string; unit?: string; county?: string }
 
@@ -71,7 +71,7 @@ export function App() {
     running = true;
     setBusy(true);
     try {
-      const r = await map.call<Result>('link', query(from, to, { ...radio }));
+      const r = unpack(await map.call<Result>('link', query(from, to, { ...radio })));
       if (tool() === 'done') batch(() => {
         setResult(r);
         setError('');

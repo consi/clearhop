@@ -50,6 +50,9 @@ export type FromNet =
   | { type: 'cover'; patch: Patch }
   | { type: 'bytes'; received: number; cached: number };
 
+/** The step of the excess loss in a coverage map, dB. The value 1 is -40 dB, and 0 is no value. */
+export const EXCESS_UNIT = 0.02;
+
 /** Some rows of a coverage map: for each place the loss and the elevation, see web/cover.go. */
 export interface Patch {
   id: number;
@@ -60,9 +63,13 @@ export interface Patch {
   step: number;
   /** receiver threshold for 1 MHz and a signal-to-noise ratio of 0 dB, dBm */
   noise: number;
+  /** free space loss at 1 km in dB, and gas loss in dB/km */
+  free: number;
+  gas: number;
   width: number;
   height: number;
   first: number;
   rows: number;
-  data: Uint8Array;
+  /** for each place the excess loss and the elevation, see coverage.ts */
+  data: Uint16Array;
 }

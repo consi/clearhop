@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 )
 
@@ -50,14 +51,17 @@ type Options struct {
 
 // Store is a directory of tiles. All goroutines can use it at the same time.
 type Store struct {
-	dir     string
-	max     int
-	mu      sync.Mutex
-	open    map[TileID]*handle
-	tick    uint64
-	closed  bool
-	cache   *blockCache[Block]
-	sketch  *blockCache[sketch]
+	dir    string
+	max    int
+	mu     sync.Mutex
+	open   map[TileID]*handle
+	tick   uint64
+	closed bool
+	cache  *blockCache[Block]
+	sketch *blockCache[sketch]
+	// blocks has the memory of blocks that left the cache and that no cursor uses. A block has 71 KB, so new memory for each one
+	// takes more time than the decoder, and the garbage collector must run all the time.
+	blocks  sync.Pool
 	version atomic.Uint64 // number of calls of Refresh and Close
 	borders *Borders
 	climate *Climate
@@ -70,6 +74,8 @@ type handle struct {
 	ready atomic.Bool // set after a successful load
 	err   error
 	unmap func() error
+	size  int64 // of the file, and
+	time  time.Time
 	refs  int
 	gone  bool // evicted: unmap when the last cursor lets go
 	last  uint64
@@ -92,10 +98,20 @@ func Open(dir string, o Options) (*Store, error) {
 	}
 	s := &Store{dir: dir, max: o.MaxTiles, open: map[TileID]*handle{}}
 	if o.CacheMB > 0 {
+		s.blocks.New = func() any { return new(Block) }
 		s.cache = newBlockCache[Block](o.CacheMB << 20)
+		s.cache.keep, s.cache.drop = func(b *Block) { b.users.Add(1) }, s.letGo
 		s.sketch = newBlockCache[sketch](o.CacheMB << 20 / 2)
 	}
 	return s, nil
+}
+
+// letGo ends one use of a block. The last user makes its memory free for another block. If a user forgets this call, the garbage
+// collector gets the block.
+func (s *Store) letGo(b *Block) {
+	if b.users.Add(-1) == 0 {
+		s.blocks.Put(b)
+	}
 }
 
 // Dir returns the directory of the store.
@@ -146,6 +162,9 @@ func (s *Store) acquire(id TileID) (*handle, error) {
 	return h, nil
 }
 func (h *handle) load(dir string) {
+	if i, err := os.Stat(h.id.Path(dir)); err == nil { // before the file opens, so a change at this moment is not lost
+		h.size, h.time = i.Size(), i.ModTime()
+	}
 	d, unmap, err := MapFile(h.id.Path(dir))
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -214,7 +233,17 @@ func (s *Store) free(h *handle) {
 	}
 }
 
-// Refresh removes all data from memory. The next read opens the files again and thus finds new versions. A cursor keeps the old
+// current reports whether the tile is in memory and its file is still the same.
+func (h *handle) current(dir string) bool {
+	if !h.ready.Load() {
+		return false
+	}
+	i, err := os.Stat(h.id.Path(dir))
+	return err == nil && i.Size() == h.size && i.ModTime().Equal(h.time)
+}
+
+// Refresh removes the data of all files that changed from memory. The next read opens these files again and thus finds the new
+// versions. The other tiles keep their blocks, because an installation changes one tile after the other. A cursor keeps the old
 // version of a tile until it goes to other tiles.
 func (s *Store) Refresh() {
 	s.mu.Lock()
@@ -222,7 +251,9 @@ func (s *Store) Refresh() {
 	s.version.Add(1)
 	s.borders, s.climate = nil, nil
 	for _, h := range s.open {
-		s.drop(h)
+		if !h.current(s.dir) {
+			s.drop(h)
+		}
 	}
 }
 
@@ -270,8 +301,10 @@ func (s *Store) Stats() (o Stats) {
 }
 
 // blockCache keeps decoded blocks. It has 16 parts with separate locks, and it uses the CLOCK algorithm. The blocks do not
-// change. When the cache removes a block, a different cursor can still read it, so the garbage collector releases the memory.
+// change. When the cache removes a block, a different cursor can still read it. So the garbage collector releases the memory, or
+// the functions keep and drop count the users. The cache is a user too.
 type blockCache[V any] struct {
+	keep, drop func(*V)
 	sh         [16]cacheShard[V]
 	hits, miss atomic.Uint64
 }
@@ -308,7 +341,9 @@ func (c *blockCache[V]) get(r *tile, k int) *V {
 	var b *V
 	if ok {
 		s.ring[i].used = true
-		b = s.ring[i].b
+		if b = s.ring[i].b; c.keep != nil {
+			c.keep(b)
+		}
 	}
 	s.mu.Unlock()
 	if ok {
@@ -319,12 +354,15 @@ func (c *blockCache[V]) get(r *tile, k int) *V {
 	return b
 }
 
-// peek is get without an effect on the statistics or on the sequence of removal.
+// peek is get without an effect on the statistics or on the sequence of removal. The caller is a user of the block too.
 func (c *blockCache[V]) peek(r *tile, k int) *V {
 	s := c.shard(int32(k))
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if i, ok := s.m[cacheKey{r, int32(k)}]; ok {
+		if c.keep != nil {
+			c.keep(s.ring[i].b)
+		}
 		return s.ring[i].b
 	}
 	return nil
@@ -337,6 +375,9 @@ func (c *blockCache[V]) put(r *tile, k int, b *V) {
 	if _, ok := s.m[key]; ok {
 		return
 	}
+	if c.keep != nil {
+		c.keep(b)
+	}
 	if len(s.ring) < s.cap {
 		s.m[key] = len(s.ring)
 		s.ring = append(s.ring, cacheSlot[V]{key, b, false})
@@ -347,6 +388,9 @@ func (c *blockCache[V]) put(r *tile, k int, b *V) {
 		s.hand = (s.hand + 1) % len(s.ring)
 	}
 	delete(s.m, s.ring[s.hand].key)
+	if c.drop != nil {
+		c.drop(s.ring[s.hand].b)
+	}
 	s.ring[s.hand] = cacheSlot[V]{key, b, false}
 	s.m[key] = s.hand
 	s.hand = (s.hand + 1) % len(s.ring)

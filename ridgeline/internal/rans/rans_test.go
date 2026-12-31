@@ -88,9 +88,69 @@ func FuzzReadTables(f *testing.F) {
 			return
 		}
 		for _, c := range d {
-			if len(c) != 0 && len(c) != slots {
-				t.Fatalf("table has %d slots", len(c))
+			n := uint32(0)
+			for i := 0; c.slot != nil && i < slots && c.slot[i]&255 == 0; i++ {
+				n++
+			}
+			if n != c.zero && n != slots { // the file cannot have a frequency of 4096
+				t.Fatalf("symbol 0 has %d slots, not %d", n, c.zero)
 			}
 		}
 	})
+}
+
+// Row and Zeros must give the same values as Next.
+func TestRow(t *testing.T) {
+	r := rand.New(rand.NewPCG(2, 3))
+	var toks []Token
+	for i := range 20000 {
+		v := int32(0)
+		if c := i / 40 % 4; c > 0 && r.IntN(4) < c {
+			v = int32(r.NormFloat64() * math.Exp2(float64(r.IntN(4*c))))
+		}
+		toks = append(toks, Token{v, uint8(i / 40 % 4)})
+	}
+	var h Histogram
+	h.Add(toks, 0)
+	et := h.Tables()
+	dt, _, err := ReadTables(et.AppendTo(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, all := range [][]Token{toks, toks[:1], toks[80:90]} {
+		var b Reader
+		b.Reset(Append(nil, all, et, nil), dt)
+		for i := 0; i < len(all); {
+			n := min(1+r.IntN(30), len(all)-i)
+			for n > 1 && all[i+n-1].Ctx != all[i].Ctx {
+				n--
+			}
+			if r.IntN(2) == 0 {
+				k := b.Zeros(int(all[i].Ctx), n)
+				for j := range k {
+					if all[i+j].Value != 0 {
+						t.Fatalf("token %d is not 0", i+j)
+					}
+				}
+				if i += k; k < n && all[i].Value == 0 {
+					t.Fatalf("token %d is 0", i)
+				}
+				continue
+			}
+			ctx, v := make([]uint8, 2*n), make([]int32, n)
+			for j := range n {
+				ctx[2*j] = all[i+j].Ctx - 1
+			}
+			b.Row(1, ctx, 2, v)
+			for j, g := range v {
+				if g != all[i+j].Value {
+					t.Fatalf("token %d: got %d, want %d", i+j, g, all[i+j].Value)
+				}
+			}
+			i += n
+		}
+		if !b.Complete() {
+			t.Fatal("the stream is not complete")
+		}
+	}
 }

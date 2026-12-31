@@ -202,12 +202,13 @@ type linkResult struct {
 	Profile      profile    `json:"profile"`
 }
 
-// profile has one value for each interval of the path: the sample with the highest surface.
+// profile has one value for each interval of the path: the sample with the highest surface. The lists have the differences to the
+// value before, because a user who moves a site gets many profiles, and small whole numbers are short and fast to write.
 type profile struct {
-	At      []float64 `json:"at"`      // m
-	Terrain []float64 `json:"terrain"` // m above sea level
-	Object  []float64 `json:"object"`  // m
-	Kind    string    `json:"kind"`    // one letter for each sample: g ground, t trees, b building, w water, - no data
+	At      []int  `json:"at"`      // m
+	Terrain []int  `json:"terrain"` // 0.1 m above sea level
+	Object  []int  `json:"object"`  // 0.1 m
+	Kind    string `json:"kind"`    // one letter for each sample: g ground, t trees, b building, w water, - no data
 }
 
 const (
@@ -313,6 +314,8 @@ func (s *Server) evaluate(ctx context.Context, q linkQuery) (*link.Result, *ridg
 // shorten reduces a profile to a size that a screen can show.
 func shorten(c *ridgeline.Cursor, p []ridgeline.Sample) (o profile, err error) {
 	kind := make([]byte, 0, profilePoints+2)
+	o.At, o.Terrain, o.Object = make([]int, 0, profilePoints+2), make([]int, 0, profilePoints+2), make([]int, 0, profilePoints+2)
+	var last [3]int
 	add := func(s *ridgeline.Sample) error {
 		k := byte('g')
 		if !s.HasData() {
@@ -331,7 +334,9 @@ func shorten(c *ridgeline.Cursor, p []ridgeline.Sample) (o profile, err error) {
 				k = 't'
 			}
 		}
-		o.At, o.Terrain, o.Object = append(o.At, round(s.Dist, 0)), append(o.Terrain, round(s.Terrain, 1)), append(o.Object, round(s.Object, 1))
+		v := [3]int{int(math.Round(s.Dist)), int(math.Round(s.Terrain * 10)), int(math.Round(s.Object * 10))}
+		o.At, o.Terrain, o.Object = append(o.At, v[0]-last[0]), append(o.Terrain, v[1]-last[1]), append(o.Object, v[2]-last[2])
+		last = v
 		kind = append(kind, k)
 		return nil
 	}

@@ -34,6 +34,9 @@ func TestSketch(t *testing.T) {
 			if s.Kind != w.Kind || math.Abs(s.Terrain-w.Terrain) > 1e-9 || math.Abs(s.Surface-w.Surface) > 1e-9 || math.Abs(s.Object-w.Object) > 1e-9 {
 				t.Fatalf("%v: %+v, not %+v", p, s.Sample, w)
 			}
+			if v, err := a.At(q); err != nil || v != w { // a sketch does not decode all cells of its block
+				t.Fatalf("%v after a sketch: %+v %v, not %+v", q, v, err, w)
+			}
 			class, err := b.BandAt(LandCover, q)
 			if errors.Is(err, ErrNoData) || !w.HasData() {
 				class = -1

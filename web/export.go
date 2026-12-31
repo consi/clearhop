@@ -389,7 +389,7 @@ func (q *session) lossFor(ctx context.Context, id int, p detailQuery, window *[4
 	if w*h/(p.Step*p.Step) > most {
 		return nil, fmt.Errorf("too many places for this format; the smallest resolution for this area is %.1f m", math.Ceil(10*math.Sqrt(w*h/most))/10)
 	}
-	area.Step, area.Samples, area.Relief = p.Step, fileSamples, nil // a file has the exact profiles
+	area.Step, area.Samples, area.Careful = p.Step, fileSamples, true
 	key := s.lossKey(p.coverQuery)
 	seen := s.losses.get(key)
 	if seen.has(area) {

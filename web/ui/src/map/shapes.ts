@@ -182,45 +182,48 @@ function straighten(p: Pt[], axis: number): Pt[] {
  * tile starts after apron cells. The result has the buildings that touch the tile, and used marks the cells of all buildings.
  */
 export function buildings(v: Uint16Array, n: number, cell: number, apron: number): { list: Building[]; used: Uint8Array } {
-  const label = new Int32Array(n * n), used = new Uint8Array(n * n), list: Building[] = [], stack: number[] = [], low = 2 * LOWEST;
-  let some = false;
-  for (let i = 0; i < n * n; i++) if (v[i] & 1 && v[i] >= low) { label[i] = -1; some = true; }
-  if (!some) return { list, used };
+  const used = new Uint8Array(n * n), list: Building[] = [], low = 2 * LOWEST;
+  let last: number[] = []; // the cells of the last step
+  for (let i = 0; i < n * n; i++) if (v[i] & 1 && v[i] >= low) last.push(i);
+  if (!last.length) return { list, used };
+  const label = new Int32Array(n * n);
+  for (const i of last) label[i] = -1;
   // The land cover has cells of 4 m, so the edges come from the heights: a high cell beside a building belongs to it.
   for (let step = 0; step < (cell > 2 ? 1 : 2); step++) {
     const more: number[] = [];
-    for (let i = n; i < n * n - n; i++) {
-      if (label[i] || v[i] < low) continue;
-      const h = v[i];
-      const near = (j: number) => label[j] === -1 && h > 0.55 * v[j] && h < 1.5 * v[j];
-      if (near(i - 1) || near(i + 1) || near(i - n) || near(i + n)) more.push(i);
+    // Only the last new cells can add others. The cells around them get their label after the step, so a step is one cell wide.
+    for (const j of last) {
+      for (const i of [j - n, j - 1, j + 1, j + n]) {
+        if (i >= n && i < n * n - n && !label[i] && v[i] >= low && v[i] > 0.55 * v[j] && v[i] < 1.5 * v[j]) more.push(i);
+      }
     }
     for (const i of more) label[i] = -1;
+    last = more;
   }
   let id = 0;
-  for (let s = 0; s < n * n; s++) {
-    if (label[s] !== -1) continue;
+  for (let s = label.indexOf(-1); s >= 0; s = label.indexOf(-1, s + 1)) {
     id++;
-    const cells: number[] = [], box: [number, number, number, number] = [n, n, 0, 0];
+    const cells = [s], box: [number, number, number, number] = [n, n, 0, 0];
     label[s] = id;
-    stack.push(s);
-    while (stack.length) {
-      const i = stack.pop()!, x = i % n, y = (i - x) / n;
-      cells.push(i);
-      box[0] = Math.min(box[0], x);
-      box[1] = Math.min(box[1], y);
-      box[2] = Math.max(box[2], x);
-      box[3] = Math.max(box[3], y);
-      if (x > 0 && label[i - 1] === -1) { label[i - 1] = id; stack.push(i - 1); }
-      if (x < n - 1 && label[i + 1] === -1) { label[i + 1] = id; stack.push(i + 1); }
-      if (y > 0 && label[i - n] === -1) { label[i - n] = id; stack.push(i - n); }
-      if (y < n - 1 && label[i + n] === -1) { label[i + n] = id; stack.push(i + n); }
+    for (let k = 0; k < cells.length; k++) { // the list grows until it has the complete building
+      const i = cells[k], x = i % n, y = (i - x) / n;
+      if (x < box[0]) box[0] = x;
+      if (y < box[1]) box[1] = y;
+      if (x > box[2]) box[2] = x;
+      if (y > box[3]) box[3] = y;
+      if (x > 0 && label[i - 1] === -1) { label[i - 1] = id; cells.push(i - 1); }
+      if (x < n - 1 && label[i + 1] === -1) { label[i + 1] = id; cells.push(i + 1); }
+      if (y > 0 && label[i - n] === -1) { label[i - n] = id; cells.push(i - n); }
+      if (y < n - 1 && label[i + n] === -1) { label[i + n] = id; cells.push(i + n); }
     }
     if (cells.length * cell * cell < 20) continue;
     for (const i of cells) used[i] = 1;
     const reach = Math.ceil(SHADOW / cell) + 1; // the shadow goes to the south-east
     if (box[2] + reach < apron || box[3] + reach < apron || box[0] > n - apron || box[1] > n - apron) continue;
-    const heights = cells.map((i) => v[i] >> 1).sort((a, b) => a - b), cut = box[0] === 0 || box[1] === 0 || box[2] === n - 1 || box[3] === n - 1;
+    const heights = new Uint16Array(cells.length);
+    for (let k = 0; k < cells.length; k++) heights[k] = v[cells[k]] >> 1;
+    heights.sort();
+    const cut = box[0] === 0 || box[1] === 0 || box[2] === n - 1 || box[3] === n - 1;
     const rings = trace(label, n, id, box).map((r) => simplify(r, cell > 2 ? 0.7 : 0.95)).filter((r) => r.length > 2 && Math.abs(area(r)) > 3);
     if (!rings.length) continue;
     rings.sort((a, b) => Math.abs(area(b)) - Math.abs(area(a)));
@@ -235,26 +238,30 @@ export const CROWN = 4;
 /** More than the radius of the largest crown and its shadow, m. */
 const REACH = 13;
 
-/** trees puts a crown on each highest place of the objects that are not buildings. The low ones come first. */
+/** trees puts a crown on each highest place of the objects that are not buildings. The low ones come first. It removes the buildings from v. */
 export function trees(v: Uint16Array, n: number, cell: number, apron: number, used: Uint8Array, scale: number, east = 0, south = 0): Int16Array {
   const low = 2 * LOWEST, edge = Math.min(apron - 2, Math.ceil(REACH / cell)), from = apron - edge, to = n - from;
-  const at: number[] = [], h = (j: number) => (used[j] ? 0 : v[j] >> 1);
+  for (let i = 0; i < n * n; i++) if (used[i]) v[i] = 0;
+  const at: number[] = [];
   for (let y = from; y < to; y++) {
     for (let x = from, i = y * n + x; x < to; x++, i++) {
-      if (v[i] < low || used[i]) continue;
-      const a = v[i] >> 1;
-      if (a > h(i + 1) - 1 && a > h(i + n) - 1 && a > h(i + n + 1) - 1 && a > h(i + n - 1) - 1 && a > h(i - 1) && a > h(i - n) && a > h(i - n - 1) && a > h(i - n + 1)) at.push(i);
+      if (v[i] < low) continue;
+      // The last bit is not a part of the height. A cell of the same height counts only if it is in the west or in the north.
+      const a = v[i] & ~1, b = a + 1;
+      if (a > v[i - 1] && b >= v[i + 1] && a > v[i - n] && b >= v[i + n] && a > v[i - n - 1] && a > v[i - n + 1] && b >= v[i + n - 1] && b >= v[i + n + 1]) at.push((a / 2) * n * n + i);
     }
   }
-  at.sort((a, b) => h(a) - h(b) || a - b);
-  const o = new Int16Array(at.length * CROWN);
-  at.forEach((i, k) => {
-    const x = i % n, y = (i - x) / n, a = h(i);
+  const sorted = Float64Array.from(at).sort(), o = new Int16Array(at.length * CROWN); // the height comes first, then the place
+  for (let k = 0; k < sorted.length; k++) {
+    const i = sorted[k] % (n * n), x = i % n, y = (i - x) / n, a = v[i] >> 1;
     // The place moves to the side with the higher neighbours, so the crowns are not on a grid.
-    const dx = (h(i + 1) - h(i - 1)) / (2 * a), dy = (h(i + n) - h(i - n)) / (2 * a), r = Math.min(5, Math.max(1.5, 1.1 + a / 700)) * Math.max(1, cell / 2.6);
+    const dx = ((v[i + 1] >> 1) - (v[i - 1] >> 1)) / (2 * a), dy = ((v[i + n] >> 1) - (v[i - n] >> 1)) / (2 * a), r = Math.min(5, Math.max(1.5, 1.1 + a / 700)) * Math.max(1, cell / 2.6);
     const gx = x - apron + east, gy = y - apron + south; // the tone must be equal in all tiles, so it comes from the place in the country
-    o.set([(x - apron + 0.5 + dx) * cell * scale, (y - apron + 0.5 + dy) * cell * scale, r * scale, (Math.min(800, Math.round(a / 10)) << 2) | (((gx * 7 + gy * 13) % 3 + 3) % 3)], k * CROWN);
-  });
+    o[k * CROWN] = (x - apron + 0.5 + dx) * cell * scale;
+    o[k * CROWN + 1] = (y - apron + 0.5 + dy) * cell * scale;
+    o[k * CROWN + 2] = r * scale;
+    o[k * CROWN + 3] = (Math.min(800, Math.round(a / 10)) << 2) | (((gx * 7 + gy * 13) % 3 + 3) % 3);
+  }
   return o;
 }
 
@@ -347,9 +354,10 @@ export function shape(t: Cells, get: (x: number, y: number) => Cells | undefined
       for (let y = 0; y < h; y++) v.set(d.subarray((y0 + y) * core + x0, (y0 + y) * core + x0 + w), (py + y) * n + px);
     }
   }
-  const { list, used } = buildings(v, n, cell, apron), m = core + 2, canopy = new Uint8Array(m * m);
-  for (let y = 0; y < m; y++) {
-    for (let x = 0, i = (y + apron - 1) * n + apron - 1; x < m; x++, i++) if (v[i] >= 2 * LOWEST && !used[i]) canopy[y * m + x] = 255;
+  const { list, used } = buildings(v, n, cell, apron), crowns = trees(v, n, cell, apron, used, crownScale(t.level), t.x * core, -t.y * core);
+  const m = core + 2, canopy = new Uint8Array(m * m);
+  for (let y = 0, j = 0; y < m; y++) {
+    for (let i = (y + apron - 1) * n + apron - 1, end = i + m; i < end; i++, j++) if (v[i] >= 2 * LOWEST) canopy[j] = 255; // trees removed the buildings
   }
-  return { level: t.level, x: t.x, y: t.y, roofs: roofs(list, 2 ** t.level * 0.6), crowns: trees(v, n, cell, apron, used, crownScale(t.level), t.x * core, -t.y * core), canopy, canopySize: m };
+  return { level: t.level, x: t.x, y: t.y, roofs: roofs(list, 2 ** t.level * 0.6), crowns, canopy, canopySize: m };
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 
 	"github.com/consi/clearhop/propagation"
 	"github.com/consi/clearhop/ridgeline"
@@ -61,10 +62,12 @@ type engine struct {
 	r             Radio // Radius must be set
 	gas           float64
 	bands         []bands // of each sample, if they come from sketches
+	total         bool    // only the sum of the loss is important, so do not look for trees that cannot change it
 	soft          []bool  // for each sample: the object is a tree that the wave can go through
 	near          []bool  // for each sample: it is in a wood that contains a site
 	d, floor, top []float64
 	index         []int32 // sample of each point of the thin profile
+	clutter       []float64
 	zones         []propagation.Zone
 }
 
@@ -81,23 +84,32 @@ type bands struct {
 	bare           float32 // height without the trees, m
 }
 
-// ground returns the land cover and the tree density of sample i. A value below 0 is unknown.
-func (e *engine) ground(i int, p ridgeline.Point) (class ridgeline.Class, known bool, density float64, err error) {
+// class returns the land cover of sample i, if it is known.
+func (e *engine) class(i int, p ridgeline.Point) (class ridgeline.Class, known bool, err error) {
 	if len(e.bands) > 0 {
-		b := e.bands[i]
-		return ridgeline.Class(max(0, b.class)), b.class >= 0, max(0, float64(b.density)), nil
+		b := e.bands[i].class
+		return ridgeline.Class(max(0, b)), b >= 0, nil
 	}
 	v, err := e.c.BandAt(ridgeline.LandCover, p)
-	if errors.Is(err, ridgeline.ErrNoData) {
-		return 0, false, 0, nil
-	}
 	if err != nil {
-		return 0, false, 0, err
+		if errors.Is(err, ridgeline.ErrNoData) {
+			err = nil
+		}
+		return 0, false, err
 	}
-	if density, err = e.c.Density(p); errors.Is(err, ridgeline.ErrNoData) {
+	return ridgeline.Class(v), true, nil
+}
+
+// density returns the tree density of sample i. Without data it is 0.
+func (e *engine) density(i int, p ridgeline.Point) (float64, error) {
+	if len(e.bands) > 0 {
+		return max(0, float64(e.bands[i].density)), nil
+	}
+	v, err := e.c.Density(p)
+	if err != nil && errors.Is(err, ridgeline.ErrNoData) {
 		err = nil
 	}
-	return ridgeline.Class(v), true, density, err
+	return v, err
 }
 
 // foliage has the trees near the ray of a path.
@@ -146,7 +158,7 @@ func (e *engine) scan(p []ridgeline.Sample, tx, rx float64) (o foliage, err erro
 		if low && !atSite && s.Dist-end > gap {
 			continue // too low to have an effect. Other low trees only connect the parts of a wood
 		}
-		class, known, cover, err := e.ground(i, s.Point)
+		class, known, err := e.class(i, s.Point)
 		if err != nil {
 			return o, err
 		}
@@ -163,6 +175,10 @@ func (e *engine) scan(p []ridgeline.Sample, tx, rx float64) (o foliage, err erro
 		if low {
 			continue
 		}
+		cover, err := e.density(i, s.Point)
+		if err != nil {
+			return o, err
+		}
 		part := 1.
 		if f > 0 {
 			part = min(1, (s.Surface-ray+f)/(2*f))
@@ -178,10 +194,13 @@ func (e *engine) scan(p []ridgeline.Sample, tx, rx float64) (o foliage, err erro
 func (e *engine) thin(p []ridgeline.Sample, through bool) {
 	n := len(p) - 1
 	k := max(1, (n+999)/1000)
+	size := 2 + (n+k-2)/k
+	e.d, e.floor, e.top, e.index = slices.Grow(e.d[:0], size)[:size], slices.Grow(e.floor[:0], size)[:size], slices.Grow(e.top[:0], size)[:size], slices.Grow(e.index[:0], size)[:size]
+	ds, floors, tops, index, at := e.d, e.floor, e.top, e.index, 0
 	add := func(i int, d, floor, top float64) {
-		e.d, e.floor, e.top, e.index = append(e.d, d/1000), append(e.floor, floor), append(e.top, top), append(e.index, int32(i))
+		ds[at], floors[at], tops[at], index[at] = d/1000, floor, top, int32(i)
+		at++
 	}
-	e.d, e.floor, e.top, e.index = e.d[:0], e.floor[:0], e.top[:0], e.index[:0]
 	add(0, 0, p[0].Terrain, p[0].Terrain)
 	for i := 1; i < n; i += k {
 		best, top := -1, math.Inf(-1)
@@ -198,8 +217,7 @@ func (e *engine) thin(p []ridgeline.Sample, through bool) {
 			}
 		}
 		if best < 0 {
-			last := len(e.top) - 1
-			add(i, p[i].Dist, e.floor[last], e.top[last])
+			add(i, p[i].Dist, floors[at-1], tops[at-1])
 			continue
 		}
 		add(best, p[best].Dist, p[best].Terrain, top)
@@ -213,14 +231,21 @@ func (e *engine) loss(ctx context.Context, p []ridgeline.Sample, tx, rx, gainTX,
 	a, b := p[0].Terrain+tx, p[n].Terrain+rx
 	km := p[n].Dist / 1000
 	o := Loss{FreeSpace: propagation.FreeSpace(km, e.r.GHz)}
-	trees, err := e.scan(p, a, b)
-	if err != nil {
-		return o, err
+	var trees foliage
+	scan := func() error {
+		f, err := e.scan(p, a, b)
+		if e.r.Trees == RealTrees {
+			trees, o.Trees = f, f.length
+		}
+		return err
 	}
-	if e.r.Trees != RealTrees {
-		trees = foliage{}
+	// For a map, the first calculation comes before the scan, because many paths need no scan. Without trees it is not possible.
+	late := e.total && e.r.Trees != NoTrees
+	if !late {
+		if err := scan(); err != nil {
+			return o, err
+		}
 	}
-	o.Trees = trees.length
 	excess := func(through bool) (float64, error) {
 		if err := ctx.Err(); err != nil {
 			return 0, err
@@ -235,6 +260,11 @@ func (e *engine) loss(ctx context.Context, p []ridgeline.Sample, tx, rx, gainTX,
 	over, err := excess(e.r.Trees == NoTrees)
 	if err != nil {
 		return o, err
+	}
+	if late && e.r.Trees == RealTrees && !(over <= 0) { // a way through the trees cannot be better than a free path
+		if err := scan(); err != nil {
+			return o, err
+		}
 	}
 	// The other ways: through all trees, or through the wood at a site and over the others.
 	through := func(loss float64) error {
@@ -287,7 +317,8 @@ func (e *engine) model(p []ridgeline.Sample, tx, rx, gainTX, gainRX float64) (fl
 	}
 	q.Zones = e.zones
 	if e.r.Model == P1812 {
-		q.Clutter = make([]float64, len(e.d))
+		e.clutter = slices.Grow(e.clutter[:0], len(e.d))[:len(e.d)]
+		q.Clutter = e.clutter
 		for i := range q.Clutter {
 			q.Clutter[i] = e.top[i] - e.floor[i]
 		}

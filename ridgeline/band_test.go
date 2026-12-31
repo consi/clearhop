@@ -2,6 +2,8 @@ package ridgeline
 
 import (
 	"errors"
+	"math/rand/v2"
+	"os"
 	"testing"
 )
 
@@ -73,4 +75,105 @@ func FuzzParseBand(f *testing.F) {
 			t.Fatal(err)
 		}
 	})
+}
+
+// A cursor remembers the last results, and they must not change what it returns.
+func TestCursorMemory(t *testing.T) {
+	src := testStore(t, Options{})
+	ids, err := src.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := os.ReadFile(ids[0].Path(src.Dir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, err := parseTile(d, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	band := func(tag string, n int, codec BandCodec, value func(i int) int32) Section {
+		s, err := EncodeBand(tag, "", codec, n, head.w*head.h, func(k int, d []int32) {
+			for i := range d {
+				d[i] = value(i / (k%3*7 + 1))
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	const other = "test"
+	d, err = ReplaceBands(d, band(LandCover, 16, Classes, func(i int) int32 { return int32(i % 8) }), band(other, 16, Classes, func(i int) int32 { return int32(i % 5) }), band(TreeDensity, 8, Levels, func(i int) int32 { return int32(8 - i%3*i%9) }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := WriteTile(dir, ids[0], d); err != nil {
+		t.Fatal(err)
+	}
+	st, err := Open(dir, Options{CacheMB: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	c, r := st.Cursor(), rand.New(rand.NewPCG(3, 4))
+	defer c.Close()
+	b := ids[0].Bounds()
+	p, found := randPoint(r, b), 0
+	for range 3000 {
+		if r.IntN(20) == 0 {
+			p = randPoint(r, b)
+		}
+		p.E, p.N = p.E+20*r.Float64()-10, p.N+20*r.Float64()-10
+		n := st.Cursor()
+		for _, i := range r.Perm(4) {
+			var got, want float64
+			var e1, e2 error
+			switch i {
+			case 0:
+				got, e1 = c.Density(p)
+				want, e2 = n.Density(p)
+			case 1:
+				var v, w int32
+				v, e1 = c.BandAt(LandCover, p)
+				w, e2 = n.BandAt(LandCover, p)
+				got, want = float64(v), float64(w)
+			case 2:
+				var v, w int32
+				v, e1 = c.BandAt(other, p)
+				w, e2 = n.BandAt(other, p)
+				got, want = float64(v), float64(w)
+			case 3:
+				var v, w Sample
+				v, e1 = c.At(p)
+				w, e2 = n.At(p)
+				got, want = v.Surface, w.Surface
+			}
+			if got != want || (e1 == nil) != (e2 == nil) || e1 != nil && !errors.Is(e1, ErrNoData) {
+				t.Fatalf("read %d at %v: %g %v, with a new cursor %g %v", i, p, got, e1, want, e2)
+			}
+		}
+		if s, _ := n.At(p); s.HasData() {
+			found++
+		}
+		n.Close()
+	}
+	if found < 300 {
+		t.Fatalf("only %d places with data", found)
+	}
+	a, i := randPoint(r, b), 0
+	l, err := c.AppendProfile(t.Context(), nil, a, p, 1.5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for s, err := range c.Profile(t.Context(), a, p, 1.5) {
+		if err != nil || i >= len(l) || s != l[i] {
+			t.Fatalf("sample %d of the profile is different: %v", i, err)
+		}
+		i++
+	}
+	if i != len(l) {
+		t.Fatalf("%d samples, want %d", len(l), i)
+	}
 }

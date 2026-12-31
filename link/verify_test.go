@@ -243,3 +243,62 @@ func TestFreeRange(t *testing.T) {
 		}
 	}
 }
+
+// A map looks for trees only if they can change the loss. The sum must be the same.
+func TestTotal(t *testing.T) {
+	t.Parallel()
+	st := forest(t, func(x, y int) int32 {
+		if h := x/90*7 + y/70*13; h%5 == 0 {
+			return int32(500 + h%4*500)
+		}
+		return 0
+	})
+	c, scans := st.Cursor(), 0
+	defer c.Close()
+	for _, ghz := range []float64{.145, 5.8} {
+		for _, model := range []Model{Budget, P1812, P2001} {
+			for _, trees := range []Trees{RealTrees, SolidTrees, NoTrees} {
+				r := Radio{GHz: ghz, Climate: climate(), Radius: 8500, Model: model, Trees: trees}
+				all, quick := newEngine(c, r), newEngine(c, r)
+				quick.total = true
+				for i := range 60 {
+					p, err := c.AppendProfile(t.Context(), nil, at(3000, 5000), at(3500+float64(i)*37, 4000+float64(i*i%50)*60), 2)
+					if err != nil {
+						t.Fatal(err)
+					}
+					h := 5 + float64(i%6)*12
+					v, e1 := all.loss(t.Context(), p, h, 10, 0, 0)
+					w, e2 := quick.loss(t.Context(), p, h, 10, 0, 0)
+					if e1 != nil || e2 != nil || v.Total() != w.Total() {
+						t.Fatalf("%g GHz, %v, trees %d, path %d: %g dB, in a map %g dB (%v, %v)", ghz, model, trees, i, v.Total(), w.Total(), e1, e2)
+					}
+					if v.Foliage > 0 {
+						scans++
+					}
+				}
+			}
+		}
+	}
+	if scans == 0 {
+		t.Error("no path goes through the trees")
+	}
+}
+
+// A path from the relief makes no garbage, because a map of 50 km has more than 100 million samples.
+func TestReliefAllocs(t *testing.T) {
+	st := testStore(t)
+	w := worker{engine: newEngine(st.Cursor(), Radio{GHz: 5.8, Climate: climate(), Radius: 8500}), tx: Site{Point: at(2000, 7000), Height: 30}, a: Area{Center: at(2000, 7000), Radius: 1e5, Receiver: Site{Height: 10}, Relief: reliefOf(t, st)}}
+	defer w.c.Close()
+	for _, rough := range []bool{false, true} {
+		w.a.Rough = rough
+		for _, p := range []ridgeline.Point{at(7000, 7000), at(12000, 7000)} {
+			if n := testing.AllocsPerRun(20, func() {
+				if _, _, err := w.received(t.Context(), p); err != nil {
+					t.Fatal(err)
+				}
+			}); n > 2 {
+				t.Errorf("rough %v: a path to %v makes %g objects", rough, p, n)
+			}
+		}
+	}
+}

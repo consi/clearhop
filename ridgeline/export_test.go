@@ -88,12 +88,11 @@ func equalBlocks(t *testing.T, a, b []byte, mask []bool) {
 		t.Fatal(err)
 	}
 	var p, q Block
-	var s [gridN * gridN]int32
 	for k, ok := range mask {
 		if !ok {
 			continue
 		}
-		if err := errors.Join(x.decode(k, &p, nil, &s), y.decode(k, &q, nil, &s)); err != nil {
+		if err := errors.Join(x.decode(k, &p, nil), y.decode(k, &q, nil)); err != nil {
 			t.Fatal(err)
 		}
 		for i := range BlockSize * BlockSize {
@@ -342,14 +341,13 @@ func TestMergeSurveys(t *testing.T) {
 	r, _ := parseTile(d, true)
 	q, _ := parseTile(b, true)
 	var x, y Block
-	var s [gridN * gridN]int32
 	for k := range west {
 		c := k % tileBlocks
 		west[k], east[k] = c < wideW/2, c > wideW/2 && c < wideW
 		if c != wideW/2 {
 			continue
 		}
-		if err := errors.Join(r.decode(k, &x, nil, &s), q.decode(k, &y, nil, &s)); err != nil {
+		if err := errors.Join(r.decode(k, &x, nil), q.decode(k, &y, nil)); err != nil {
 			t.Fatal(err)
 		}
 		for i := range BlockSize * BlockSize {

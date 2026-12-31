@@ -36,18 +36,16 @@ func Median(g []int32, w, x, y int) (int32, int) {
 		}
 		return n, context(2 * rans.Abs(g[i-w+1]-n))
 	}
-	a, b, d := g[i-1], g[i-w], g[i-w-1]
-	e := b
+	e := g[i-w]
 	if x+1 < w {
 		e = g[i-w+1]
 	}
-	p := a + b - d
-	if mx := max(a, b); d >= mx {
-		p = min(a, b)
-	} else if mn := min(a, b); d <= mn {
-		p = mx
-	}
-	return p, context(rans.Abs(a-d) + rans.Abs(b-d) + rans.Abs(e-b))
+	return Inner(g[i-1], g[i-w], g[i-w-1], e)
+}
+
+// Inner is Median for a sample that has all neighbours: a to the west, b to the north, d to the north-west, e to the north-east.
+func Inner(a, b, d, e int32) (int32, int) {
+	return max(min(a, b), min(max(a, b), a+b-d)), context(rans.Abs(a-d) + rans.Abs(b-d) + rans.Abs(e-b))
 }
 
 // Class returns the most probable class, the second candidate and the context, from the cells to the west and north.

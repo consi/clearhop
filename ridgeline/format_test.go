@@ -26,9 +26,8 @@ func TestFrozenFormat(t *testing.T) {
 	c := crc32.NewIEEE()
 	le := binary.LittleEndian
 	var b Block
-	var sc [gridN * gridN]int32
 	for k := range r.w * r.h {
-		if err := r.decode(k, &b, nil, &sc); err != nil {
+		if err := r.decode(k, &b, nil); err != nil {
 			t.Fatal(err)
 		}
 		for y := range BlockSize {

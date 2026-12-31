@@ -58,7 +58,7 @@ export function Palette(p: Props) {
   }
   return (
     <>
-      <Choice label="Colours show" value={p.mode} options={[['classes', 'Classes'], ['margin', 'Margin'], ['signal', 'Signal'], ['snr', 'SNR']]} onChange={p.onMode} />
+      <Choice label="Colours show" value={p.mode} options={[['margin', 'Margin'], ['signal', 'Signal'], ['snr', 'SNR'], ['classes', 'Classes']]} onChange={p.onMode} />
       <Show when={p.mode !== 'classes'}>
         <div class="field">
           <label for="palette">Palette</label>

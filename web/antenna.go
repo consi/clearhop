@@ -2,13 +2,49 @@ package web
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"math"
 
 	"github.com/consi/clearhop/link"
 )
 
-const cutStep = .2 // dB for one unit of a cut
+// cut has the loss in dB for each degree. In a message it is base64 with 360 numbers of 16 bits in steps of 0.01 dB. Larger steps
+// would be visible as steps in the edges of a coverage.
+type cut []float64
+
+const (
+	cutStep    = .01
+	oldCutStep = .2 // browsers can have antennas of versions before 0.0.5, with one byte for each degree
+)
+
+func (c cut) MarshalText() ([]byte, error) {
+	var b []byte
+	for _, v := range c {
+		b = binary.LittleEndian.AppendUint16(b, uint16(math.Max(0, math.Min(math.MaxUint16, math.Round(v/cutStep)))))
+	}
+	return base64.StdEncoding.AppendEncode(nil, b), nil
+}
+
+func (c *cut) UnmarshalText(t []byte) error {
+	b, err := base64.StdEncoding.AppendDecode(nil, t)
+	if err != nil {
+		return err
+	}
+	*c = make(cut, 360)
+	for i := range *c {
+		switch len(b) {
+		case 720:
+			(*c)[i] = float64(binary.LittleEndian.Uint16(b[2*i:])) * cutStep
+		case 360:
+			(*c)[i] = float64(b[i]) * oldCutStep
+		default:
+			return errors.New("an antenna needs 360 values in each plane")
+		}
+	}
+	return nil
+}
 
 // antenna is a pattern for the browser and back. The cuts have one byte for each degree: the loss in steps of 0.2 dB. The graphics
 // processor uses the same bytes, so the map and the calculation agree.
@@ -17,15 +53,15 @@ type antenna struct {
 	Peak      float64 `json:"peak"`      // dBi
 	Width     int     `json:"width"`     // 3 dB width in degrees, 360 = all directions
 	Elevation int     `json:"elevation"` // 3 dB width in degrees
-	H         []byte  `json:"h"`         // positive to the right
-	V         []byte  `json:"v"`         // positive downward
+	H         cut     `json:"h"`         // positive to the right
+	V         cut     `json:"v"`         // positive downward
 }
 
 func newAntenna(p *link.Pattern) antenna {
 	a := antenna{Name: p.Name, Peak: round(p.Peak, 2)}
-	pack := func(c *[360]float64, front bool) (b []byte, width int) {
+	pack := func(c *[360]float64, front bool) (o cut, width int) {
 		for i, v := range c {
-			b = append(b, byte(math.Max(0, math.Min(255, math.Round(v/cutStep)))))
+			o = append(o, v)
 			if v <= 3.01 && (!front || i <= 90 || i >= 270) {
 				width++
 			}
@@ -40,7 +76,7 @@ func newAntenna(p *link.Pattern) antenna {
 func (a *antenna) pattern(peak float64) *link.Pattern {
 	p := &link.Pattern{Name: a.Name, Peak: peak}
 	for i := range 360 {
-		p.H[i], p.V[i] = float64(a.H[i])*cutStep, float64(a.V[i])*cutStep
+		p.H[i], p.V[i] = a.H[i], a.V[i]
 	}
 	return p
 }

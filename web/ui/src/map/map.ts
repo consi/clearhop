@@ -212,6 +212,7 @@ export class MapView {
 
   /** picture returns the map as it is on the screen. */
   picture(): Promise<Blob | null> {
+    this.renderer.forget();
     this.frame(performance.now()); // the canvas of the graphics processor is only readable directly after drawing
     const c = document.createElement('canvas');
     c.width = this.canvas.width;
@@ -241,6 +242,7 @@ export class MapView {
       c.width = Math.max(1, Math.round(r.width * this.ratio));
       c.height = Math.max(1, Math.round(r.height * this.ratio));
     }
+    this.renderer.forget();
     // Draw at once. An empty canvas would flash.
     this.frame(performance.now());
   }

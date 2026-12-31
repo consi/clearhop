@@ -135,16 +135,15 @@ type encoder struct {
 
 // strip is the work memory of one goroutine. It has one row of blocks and the margin that sink filling needs.
 type strip struct {
-	y0, y1  int // rows held
-	t, o    []int32
-	f       [2][]int32 // filled surfaces on the 2 m and 4 m grids
-	tmp     []int32
-	cov     []bool
-	rec, r  [gridN * gridN]int32
-	g       [1024]int32
-	toks    []rans.Token
-	blk     Block
-	scratch [gridN * gridN]int32
+	y0, y1 int // rows held
+	t, o   []int32
+	f      [2][]int32 // filled surfaces on the 2 m and 4 m grids
+	tmp    []int32
+	cov    []bool
+	rec, r [gridN * gridN]int32
+	g      [1024]int32
+	toks   []rans.Token
+	blk    Block
 }
 
 // EncodeTile makes a tile file. It needs memory for the file and for a few rows of blocks on each processor.
@@ -610,7 +609,7 @@ func (e *encoder) block(s *strip, bx, by int, final bool) (byte, error) {
 	k := by*e.w + bx
 	s.toks = s.toks[:0]
 	if t := e.from(k); t != nil {
-		if err := t.decode(k, &s.blk, &s.toks, &s.scratch); err != nil {
+		if err := t.decode(k, &s.blk, &s.toks); err != nil {
 			return 0, fmt.Errorf("base block %d: %w", k, err)
 		}
 		copy(e.pyramid[int(e.ord.pos[k])*pyramidEntry:][:pyramidEntry], t.pyramid[int(t.ord.pos[k])*pyramidEntry:])

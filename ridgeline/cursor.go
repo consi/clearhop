@@ -21,15 +21,23 @@ type Cursor struct {
 	version uint64    // see Store.version
 	scratch [gridN * gridN]int32
 	decoded int
-	bandBuf [128]*bandBuffer // decoded band blocks, see BandAt
+	bandBuf [2048]*bandBuffer // decoded band blocks, see BandAt
+	last    [2]lastBand       // of the land cover and of the tree density
+
+	// The density of the last 8 x 8 m square that came from the obstacles.
+	dense     float64
+	denseOf   cacheKey
+	denseCell int
 
 	lastSketch *sketch
 	sketchOf   cacheKey
+	relief     sketch // work memory of Relief
 }
 type heldTiles struct {
 	st   *Store
 	h    [4]*handle
 	used [4]uint64
+	last int // index of the tile of the last call
 	tick uint64
 	done bool
 }
@@ -56,8 +64,9 @@ func (s *Store) Cursor() *Cursor {
 
 // Close releases the tiles held by the cursor. A second call does no harm.
 func (c *Cursor) Close() error {
+	c.use(nil)
 	c.held.release()
-	c.cur, c.lastSketch = nil, nil
+	c.cur, c.lastSketch, c.denseOf, c.last = nil, nil, cacheKey{}, [2]lastBand{}
 	return nil
 }
 
@@ -69,11 +78,15 @@ func (c *Cursor) tile(id TileID) (*tile, error) {
 	if q.done {
 		return nil, ErrClosed
 	}
+	// Almost all calls want the tile of the call before. It is the newest one, so its age stays correct.
+	if h := q.h[q.last]; h != nil && h.id == id {
+		return h.tile, nil
+	}
 	q.tick++
 	v := 0
 	for i, h := range q.h {
 		if h != nil && h.id == id {
-			q.used[i] = q.tick
+			q.used[i], q.last = q.tick, i
 			return h.tile, nil
 		}
 		if q.used[i] < q.used[v] {
@@ -99,8 +112,16 @@ func (c *Cursor) tile(id TileID) (*tile, error) {
 	if q.h[v] != nil {
 		c.st.release(q.h[v])
 	}
-	q.h[v], q.used[v] = h, q.tick
+	q.h[v], q.used[v], q.last = h, q.tick, v
 	return h.tile, nil
+}
+
+// use replaces the block of the cursor. The cursor must be a user of the new one.
+func (c *Cursor) use(b *Block) {
+	if c.cur != nil && c.st.cache != nil {
+		c.st.letGo(c.cur)
+	}
+	c.cur = b
 }
 
 func (c *Cursor) load(r *tile, k int) (*Block, error) {
@@ -110,14 +131,16 @@ func (c *Cursor) load(r *tile, k int) (*Block, error) {
 	if c.st.cache != nil {
 		b := c.st.cache.get(r, k)
 		if b == nil {
-			b = new(Block)
-			if err := r.decode(k, b, nil, &c.scratch); err != nil {
+			b = c.st.blocks.Get().(*Block)
+			b.users.Store(1)
+			if err := r.decode(k, b, nil); err != nil {
+				c.st.letGo(b)
 				return nil, err
 			}
 			c.decoded++
 			c.st.cache.put(r, k, b)
 		}
-		c.cur = b
+		c.use(b)
 		return b, nil
 	}
 	for i := range c.own {
@@ -129,7 +152,7 @@ func (c *Cursor) load(r *tile, k int) (*Block, error) {
 	c.turn ^= 1
 	b := &c.own[c.turn]
 	c.cur = nil
-	if err := r.decode(k, b, nil, &c.scratch); err != nil {
+	if err := r.decode(k, b, nil); err != nil {
 		b.r = nil
 		return nil, err
 	}
@@ -169,19 +192,25 @@ func (s Sample) HasData() bool { return s.Kind != NoData }
 // At returns the sample at p. Places without data give a Sample with Kind NoData and no error.
 func (c *Cursor) At(p Point) (Sample, error) {
 	s := Sample{Point: p, Sigma: math.Inf(1)}
-	r, k, x, y, err := c.locate(p)
-	if errors.Is(err, ErrNoData) {
-		return s, nil
-	}
+	err := c.read(&s)
+	return s, err
+}
+
+// read fills a sample that has only its point and the sigma of a place without data.
+func (c *Cursor) read(s *Sample) error {
+	r, k, x, y, err := c.locate(s.Point)
 	if err != nil {
-		return s, err
+		if errors.Is(err, ErrNoData) {
+			err = nil
+		}
+		return err
 	}
 	b, err := c.load(r, k)
 	if err != nil {
-		return s, err
+		return err
 	}
-	b.sample(&s, x, y)
-	return s, nil
+	b.sample(s, x, y)
+	return nil
 }
 func (b *Block) sample(s *Sample, x, y int) {
 	src := b.Source(x, y)
@@ -208,7 +237,7 @@ func (c *Cursor) SourceAt(p Point) (Source, error) {
 func (c *Cursor) Profile(ctx context.Context, a, b Point, step float64) iter.Seq2[Sample, error] {
 	return func(yield func(Sample, error) bool) {
 		if !(step > 0) {
-			yield(Sample{}, errors.New("ridgeline: profile step must be positive"))
+			yield(Sample{}, errStep)
 			return
 		}
 		d := a.Dist(b)
@@ -218,14 +247,8 @@ func (c *Cursor) Profile(ctx context.Context, a, b Point, step float64) iter.Seq
 				yield(Sample{}, ctx.Err())
 				return
 			}
-			at := min(d, float64(i)*step)
-			t := 0.0
-			if d > 0 {
-				t = at / d
-			}
-			s, err := c.At(a.Lerp(b, t))
-			s.Dist = at
-			if !yield(s, err) || err != nil {
+			s := profileSample(a, b, d, step, i)
+			if err := c.read(&s); !yield(s, err) || err != nil {
 				return
 			}
 		}
@@ -234,13 +257,34 @@ func (c *Cursor) Profile(ctx context.Context, a, b Point, step float64) iter.Seq
 
 // AppendProfile adds the samples of a profile to dst. Use the same slice again to prevent new allocations.
 func (c *Cursor) AppendProfile(ctx context.Context, dst []Sample, a, b Point, step float64) ([]Sample, error) {
-	for s, err := range c.Profile(ctx, a, b, step) {
-		if err != nil {
-			return dst, err
+	if !(step > 0) {
+		return dst, errStep
+	}
+	d := a.Dist(b)
+	n := int(math.Ceil(d/step - 1e-9))
+	// The samples are written in their place, because coverage reads many million of them.
+	for i := 0; i <= n; i++ {
+		if i&1023 == 0 && ctx.Err() != nil {
+			return dst, ctx.Err()
 		}
-		dst = append(dst, s)
+		dst = append(dst, profileSample(a, b, d, step, i))
+		if err := c.read(&dst[len(dst)-1]); err != nil {
+			return dst[:len(dst)-1], err
+		}
 	}
 	return dst, nil
+}
+
+var errStep = errors.New("ridgeline: profile step must be positive")
+
+// profileSample returns sample i of a profile of d metres without its heights.
+func profileSample(a, b Point, d, step float64, i int) Sample {
+	at := min(d, float64(i)*step)
+	t := 0.0
+	if d > 0 {
+		t = at / d
+	}
+	return Sample{Point: a.Lerp(b, t), Dist: at, Sigma: math.Inf(1)}
 }
 
 // Blocks gives all blocks that touch bounds, in the sequence of the file. The next step of the loop writes to the same Block
@@ -276,7 +320,7 @@ func (c *Cursor) Blocks(ctx context.Context, bounds Bounds) iter.Seq2[*Block, er
 					yield(nil, err)
 					return
 				}
-				if err := r.decode(int(k), b, nil, &c.scratch); err != nil {
+				if err := r.decode(int(k), b, nil); err != nil {
 					if !yield(nil, err) {
 						return
 					}

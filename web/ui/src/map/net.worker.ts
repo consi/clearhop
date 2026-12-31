@@ -1,5 +1,6 @@
 // This worker has the connection to the server and the store of the browser. The main thread thus never waits for them.
 import { readLength } from './codec.ts';
+import { CoverRows, unpack } from './rows.ts';
 import { BORDERS, keyText, type FromNet, type Item, type ServerState, type ToNet } from './types.ts';
 
 const say = (m: FromNet, move: Transferable[] = []) => (self as unknown as Worker).postMessage(m, move);
@@ -28,7 +29,8 @@ function connect() {
     const b = new Uint8Array(e.data as ArrayBuffer);
     received += b.length;
     if (b[0] === 1) tiles(b);
-    else if (b[0] === 3) cover(b).catch((err) => console.error('coverage', err));
+    else if (b[0] === 3) cover(b);
+    else if (b[0] === 4) unpack(b.subarray(1)).then((t) => text(new TextDecoder().decode(t))).catch((err) => console.error('answer', err));
     else say({ type: 'borders', data: b }, [b.buffer]);
   };
   s.onclose = () => {
@@ -40,25 +42,20 @@ function connect() {
 }
 
 function text(t: string) {
-  const m = JSON.parse(t) as ServerState | { event?: undefined };
-  if (m.event === 'state') setVersion(m.version);
-  say({ type: 'text', text: t });
+  if (t.startsWith('{"event":"state"')) setVersion((JSON.parse(t) as ServerState).version); // the main thread reads all others
+  if (t.startsWith('{"event"')) say({ type: 'text', text: t });
+  else queue.then(() => say({ type: 'text', text: t })); // the answer of a coverage map comes after its last rows
 }
 
-/** cover unpacks rows of a coverage map and mixes the two values of each place, as the texture needs them. */
-async function cover(b: Uint8Array) {
-  const v = new DataView(b.buffer), f = (i: number) => v.getFloat64(6 + 8 * i, true), u = (i: number) => v.getUint16(38 + 2 * i, true);
-  const width = u(0), rows = u(3), n = width * rows;
-  const flat = new Uint8Array(await new Response(new Blob([b.slice(46)]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer());
-  const data = new Uint8Array(2 * n);
-  for (let k = 0; k < 2; k++) {
-    for (let i = 0, last = 0; i < n; i++) {
-      if (i % width === 0) last = 0;
-      last = (last + flat[k * n + i]) & 255;
-      data[2 * i + k] = last;
-    }
-  }
-  say({ type: 'cover', patch: { id: v.getUint32(1, true), pass: b[5], west: f(0), north: f(1), step: f(2), noise: f(3), width, height: u(1), first: u(2), rows, data } }, [data.buffer]);
+const rows = new CoverRows();
+let queue = Promise.resolve(); // a map can need the one before it, so the messages stay in their sequence
+
+/** cover decodes some rows of a coverage map. */
+function cover(b: Uint8Array) {
+  queue = queue.then(async () => {
+    const patch = await rows.read(b);
+    say({ type: 'cover', patch }, [patch.data.buffer]);
+  }).catch((err) => console.error('coverage', err));
 }
 
 /** tiles splits a frame into records and gives them to the decoders. */
@@ -95,9 +92,10 @@ function send(kind: number, items: Item[]) {
 let db: IDBDatabase | undefined;
 let version = '';
 let batch: [string, Uint8Array][] = [];
+let added: string[] = []; // the keys that came before stored is ready
 let timer = 0;
-let stored = new Set<string>(); // the keys in the store, so a tile that is not there needs no search
-let known: Promise<void> = Promise.resolve(); // until stored is ready
+let stored: Set<string> | undefined = new Set(); // the keys in the store, so a tile that is not there needs no search; undefined = not known yet
+let checked: Promise<void> = Promise.resolve(); // until the store has only this version
 const LIMIT = 30000; // planes, approximately 200 MB
 
 const opened = new Promise<void>((done) => {
@@ -130,28 +128,51 @@ function setVersion(v: string) {
   if (v === version) return;
   version = v;
   batch = [];
-  stored = new Set();
-  known = index(v);
+  added = [];
+  stored = undefined;
+  checked = check(v);
 }
 
-/** index reads the keys of this version, or empties the store if it has an old version or is full. */
-async function index(v: string) {
+const ended = (s: IDBObjectStore) => new Promise<void>((done) => {
+  s.transaction.addEventListener('complete', () => done());
+  s.transaction.addEventListener('abort', () => done());
+});
+
+/** check empties the store if it has an old version. */
+async function check(v: string) {
   await opened;
   const s = store('readwrite');
   if (!s) return;
-  await new Promise<void>((done) => {
-    s.transaction.addEventListener('complete', () => done());
-    s.transaction.addEventListener('abort', () => done());
-    const old = s.get('version'), keys = s.getAllKeys();
-    keys.onsuccess = () => {
-      if (old.result === v && keys.result.length <= LIMIT) {
-        if (version === v) for (const k of keys.result) stored.add(k as string);
-        return;
-      }
-      s.clear();
-      s.put(v, 'version');
-    };
-  });
+  const old = s.get('version');
+  old.onsuccess = () => {
+    if (old.result === v) return;
+    s.clear();
+    s.put(v, 'version');
+    if (version === v) stored = new Set();
+  };
+  await ended(s);
+  if (version === v && !stored) setTimeout(index, 2000, v);
+}
+
+/** index reads the keys, or empties the store if it is full. This needs 0.1 s for a full store, so the first tiles come before it. */
+async function index(v: string) {
+  if (version !== v) return;
+  const s = store('readonly');
+  if (!s) return;
+  const keys = s.getAllKeys();
+  await ended(s);
+  if (version !== v) return;
+  stored = new Set(keys.readyState === 'done' && !keys.error ? (keys.result as string[]) : []);
+  for (const k of added) stored.add(k);
+  added = [];
+  if (stored.size > LIMIT) empty();
+}
+
+function empty() {
+  stored = new Set();
+  const s = store('readwrite');
+  s?.clear();
+  s?.put(version, 'version');
 }
 
 function keep(key: string, b: Uint8Array) {
@@ -166,28 +187,23 @@ function keep(key: string, b: Uint8Array) {
       if (!s) return;
       for (const [k, v] of l) {
         s.put(v, k);
-        stored.add(k);
+        if (stored) stored.add(k);
+        else added.push(k);
       }
-      if (stored.size > LIMIT) { // a long visit
-        stored.clear();
-        s.clear();
-        s.put(version, 'version');
-      }
+      if (stored && stored.size > LIMIT) empty(); // a long visit
     }, 400);
   }
 }
-
-const EMPTY = new Uint8Array(0);
 
 async function want(items: Item[]) {
   const vector = items.filter((i) => i.planes === BORDERS), raster = items.filter((i) => i.planes !== BORDERS);
   send(1, vector);
   if (!raster.length) return;
-  await known;
+  await checked;
   const missing: Item[] = [], here: Item[] = [];
   for (const i of raster) {
     let have = 0;
-    for (let p = 0; p < 4; p++) if ((i.planes >> p) & 1 && stored.has(`${version}:${keyText(i)}/${p}`)) have |= 1 << p;
+    for (let p = 0; p < 4; p++) if ((i.planes >> p) & 1 && (!stored || stored.has(`${version}:${keyText(i)}/${p}`))) have |= 1 << p; // without the keys, look for all
     if (have) here.push({ ...i, planes: have });
     if (have !== i.planes) missing.push({ ...i, planes: i.planes & ~have });
   }
@@ -197,23 +213,22 @@ async function want(items: Item[]) {
   const lost: Item[] = []; // the browser can remove a value at any time
   let open = here.length;
   for (const i of here) {
-    const found: (Uint8Array | undefined)[] = [];
-    const list = [0, 1, 2, 3].filter((p) => (i.planes >> p) & 1);
-    let left = list.length;
+    // One question for all planes of a tile is faster than one for each plane. The keys tell which planes there are.
+    const list = [0, 1, 2, 3].filter((p) => (i.planes >> p) & 1), name = (p: number) => `${version}:${keyText(i)}/${p}`;
+    const range = IDBKeyRange.bound(name(list[0]), name(list[list.length - 1])), keys = s.getAllKeys(range), values = s.getAll(range);
     const one = () => {
-      if (--left > 0) return;
       let have = 0;
       const parts: Uint8Array[] = [];
       for (const p of list) {
-        const b = found[p];
-        if (b) {
-          have |= 1 << p;
-          cached += b.length;
-          const n: number[] = [];
-          let v = b.length;
-          for (; v > 127; v = Math.floor(v / 128)) n.push((v & 127) | 128);
-          parts.push(new Uint8Array([...n, v]), b.length ? b : EMPTY);
-        }
+        const at = values.error || keys.error ? -1 : keys.result.indexOf(name(p));
+        if (at < 0) continue;
+        const b = values.result[at] as Uint8Array;
+        have |= 1 << p;
+        cached += b.length;
+        const n: number[] = [];
+        let v = b.length;
+        for (; v > 127; v = Math.floor(v / 128)) n.push((v & 127) | 128);
+        parts.push(new Uint8Array([...n, v]), b);
       }
       if (have) {
         const r = new Uint8Array(7 + parts.reduce((n, b) => n + b.length, 0));
@@ -228,14 +243,7 @@ async function want(items: Item[]) {
       if (have !== i.planes) lost.push({ ...i, planes: i.planes & ~have });
       if (--open === 0) send(1, lost);
     };
-    for (const p of list) {
-      const q = s.get(`${version}:${keyText(i)}/${p}`);
-      q.onsuccess = () => {
-        found[p] = q.result as Uint8Array | undefined;
-        one();
-      };
-      q.onerror = one;
-    }
+    values.onsuccess = values.onerror = one;
   }
 }
 

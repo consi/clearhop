@@ -61,14 +61,17 @@ void main() {
     c = c * (1.0 - mixed.a) + mixed.rgb;
   }
   vec2 slope = t.gb;
-  float light = 0.0;
+  float light = 0.0, crown = 0.0;
   if (u_shaped) { // outlines of roofs and crowns
     vec3 s = texture(u_shapes, v / 256.0).rgb;
     float high = texture(u_objects, (v * (u_size.x - 2.0) / 256.0 + 1.0) / u_size.x).r;
     c = mix(c, mix(u_tree0, u_tree1, clamp(high / 28.0, 0.0, 1.0)), s.g * 0.92);
     c = mix(c, u_building, s.r * 0.96);
-    slope *= 1.0 - max(s.r, s.g);
+    // Trees stand on the slopes, so the light on the ground stays visible on them. Roofs are flat, and get only a part of it.
+    slope *= 1.0 - 0.65 * s.r;
+    crown = s.g;
     light = s.b * 2.0 - 1.004;
+    light *= 1.0 - s.g * smoothstep(0.6, 3.0, u_pixel) * 0.55; // small crowns must not cover the relief
   } else
   if (u_size.x > 0.0) {
     vec3 o = texture(u_objects, (v * (u_size.x - 2.0) / 256.0 + 1.0) / u_size.x).rgb;
@@ -83,7 +86,7 @@ void main() {
     vec3 n = normalize(vec3(-slope * u_relief, 1.0));
     float s = 0.62 * dot(n, vec3(-0.5, -0.5, 0.7071)) + 0.2 * dot(n, vec3(-0.7071, 0.0, 0.7071)) + 0.18 * dot(n, vec3(0.0, -0.7071, 0.7071));
     float d = (s - 0.7071) / 0.7071;
-    c = d < 0.0 ? mix(c, c * u_shadow * 1.4, clamp(-d * 1.15, 0.0, 0.9)) : mix(c, u_light, clamp(d * 1.1, 0.0, 0.6));
+    c = d < 0.0 ? mix(c, c * u_shadow * 1.4, clamp(-d * 1.15, 0.0, 0.9 - 0.15 * crown)) : mix(c, u_light, clamp(d * 1.1, 0.0, 0.6) * (1.0 - 0.45 * crown)); // green stays green
   }
 
   if (light < 0.0) c = mix(c, c * u_shadow * 1.6, min(1.0, -light * 1.35));
@@ -135,6 +138,8 @@ export class Renderer {
   private ramp!: WebGLTexture;
   private none!: WebGLTexture;
   private theme: Theme | undefined;
+  /** all that the last picture depends on; empty = draw the next one in any case */
+  private last: unknown[] = [];
 
   constructor(private canvas: HTMLCanvasElement, found: () => void) {
     const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, powerPreference: 'high-performance', desynchronized: true });
@@ -152,6 +157,7 @@ export class Renderer {
   private setup() {
     const gl = this.gl;
     this.theme = undefined;
+    this.forget();
     const p = gl.createProgram()!;
     for (const [kind, text] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]] as const) {
       const s = gl.createShader(kind)!;
@@ -231,6 +237,11 @@ export class Renderer {
     for (const t of [o.terrain, o.objects, o.shapes, o.cover, o.quality]) if (t) this.gl.deleteTexture(t);
   }
 
+  /** forget makes sure that the next draw paints, because the canvas lost its picture or someone wants to read it. */
+  forget() {
+    this.last = [];
+  }
+
   private setTheme(t: Theme) {
     if (t === this.theme) return;
     this.theme = t;
@@ -263,6 +274,11 @@ export class Renderer {
   draw(cam: Camera, ratio: number, tiles: Placed[], theme: Theme, layers: Layers, strength: number, range: [number, number], sectors: SectorView[] = [], opacity = 1, scale = usualPaint) {
     const gl = this.gl;
     if (gl.isContextLost()) return;
+    // The points and the lines are on another canvas. While only they change, the browser keeps this picture.
+    const now: unknown[] = [cam.e, cam.n, cam.scale, cam.width, cam.height, ratio, theme, layers, strength, range[0], range[1], opacity, scale, this.coverage.changes, sectors.length && sectors];
+    for (const { textures: x, fade } of tiles) now.push(x.terrain, x.objects, x.shapes, x.cover, x.quality, fade); // new planes are always new textures
+    if (now.length === this.last.length && now.every((v, i) => v === this.last[i])) return;
+    this.last = now;
     gl.useProgram(this.program);
     gl.activeTexture(gl.TEXTURE4);
     gl.bindTexture(gl.TEXTURE_2D, this.ramp);
@@ -285,10 +301,10 @@ export class Renderer {
     for (const t of tiles) {
       const x = t.textures, size = SIZE * 2 ** t.level;
       if (!x.terrain) continue;
-      const [left, top] = cam.toScreen(t.x * size - 0.5, (t.y + 1) * size - 0.5);
-      // Whole pixels, so there is no gap between the tiles.
+      const [left, top] = cam.toScreen(t.x * size - 0.5, (t.y + 1) * size - 0.5), [right, bottom] = cam.toScreen((t.x + 1) * size - 0.5, t.y * size - 0.5);
+      // Whole pixels, and the same formula for the edge of both tiles, so there is no gap between them.
       const px = (q: number) => Math.round(q * ratio);
-      const x0 = px(left), y0 = px(top), x1 = px(left + size / cam.scale), y1 = px(top + size / cam.scale);
+      const x0 = px(left), y0 = px(top), x1 = px(right), y1 = px(bottom);
       const w = this.canvas.width, h = this.canvas.height;
       gl.uniform4f(this.at.u_place, (2 * x0) / w - 1, 1 - (2 * y0) / h, (2 * (x1 - x0)) / w, (-2 * (y1 - y0)) / h);
       const o = layers.objects && x.objects, c = (layers.cover || layers.objects) && x.cover, q = layers.quality && x.quality;

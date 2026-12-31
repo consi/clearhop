@@ -1,13 +1,13 @@
 import { batch, createEffect, createMemo, createSignal, For, on, Show, untrack } from 'solid-js';
 import { createStore } from 'solid-js/store';
-import { STEP_ROUND, type Antenna, type Probe, type SectorView } from '../map/coverage.ts';
+import { cutOf, homesOf, STEP_ROUND, type Homes, type Antenna, type Probe, type SectorView } from '../map/coverage.ts';
 import { classes, palettes, paintOf, scales, spread, valid, type Mode, type Scale, type Stop } from '../map/palette.ts';
 import type { MapView } from '../map/map.ts';
 import { MEASURE, type Point, type SectorMarks } from '../map/overlay.ts';
 import { Choice, download, Export, Field } from './Fields.tsx';
 import { Channel } from './Channel.tsx';
 import { Frame } from './Frame.tsx';
-import { channelText, freeRange, noises, otherBands, presets, treeHints, treeModes, verdict, type Noise, type Result, type Trees } from './link.ts';
+import { channelText, freeRange, noises, otherBands, presets, treeHints, treeModes, unpack, verdict, type Noise, type Result, type Trees } from './link.ts';
 import { Legend, Palette, type Own } from './Palette.tsx';
 import { Position } from './Position.tsx';
 import { recall, remember, sentence } from './store.ts';
@@ -20,7 +20,7 @@ const first = presets.find((x) => x.radio.ghz === 5.8)!;
 const usual = {
   ...first.radio, height: 30, power: first.site.power, gain: 17, azimuth: 0, tilt: 2, skew: 0, radius: 5, clientHeight: 10, clientGain: first.site.gain, clientPower: first.site.power, clientLoss: 0,
   loss: 1, polarization: 'v' as 'v' | 'h', noise: 'rural' as Noise, model: 'budget' as 'budget' | 'p1812' | 'p2001', time: 50, opacity: 0.55, antenna: first.antenna,
-  trees: 'model' as Trees, paint: 'classes' as Mode, stops: {} as Partial<Record<Scale, Stop[]>>, own: [] as Own[],
+  trees: 'model' as Trees, view: 'margin' as Mode, stops: {} as Partial<Record<Scale, Stop[]>>, own: [] as Own[],
   fileStep: 5, fileArea: 'circle' as 'circle' | 'view',
 };
 interface Client { id: string; name: string; at: Point; height: number; gain: number; power: number; loss: number; /** the sector that the user selected; without it, the best one */ sector?: string }
@@ -31,8 +31,10 @@ interface Answer { result?: Result; error?: string; /** the sector of the client
 
 /** The list of typical antennas had this name for a dipole before version 0.0.3. */
 const antennaName = (name: string) => (name === 'Omni 2.15 dBi' ? 'Vertical dipole' : name);
+const whole = (v: number) => v.toLocaleString('en').replaceAll(',', '\u202f');
+/** km2 is an area. A small one needs more figures. */
+const km2 = (v: number) => `${v < 10 ? v.toFixed(2) : v < 100 ? v.toFixed(1) : whole(Math.round(v))} km²`;
 const figure = (v: number) => v.toFixed(1).replace('-', '\u2212');
-const bytes = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 const one = (p: Point): Point => [Math.round(p[0] * 10) / 10, Math.round(p[1] * 10) / 10];
 const same = (a: Point, b: Point) => a[0] === b[0] && a[1] === b[1];
 const far = (a: Point, b: Point) => Math.hypot(a[0] - b[0], a[1] - b[1]);
@@ -69,7 +71,7 @@ export function createSector(map: () => MapView | undefined, online: () => boole
   const [typical, setTypical] = createSignal<Wire[]>([]);
   const custom0 = recall<{ a?: Wire; list?: Wire[] }>('sector.antenna', {});
   const [custom, setCustom] = createSignal<Wire[]>(custom0.list ?? (custom0.a ? [custom0.a] : []));
-  const antennas = createMemo(() => [...typical(), ...custom()].map((w) => ({ wire: w, antenna: { ...w, h: bytes(w.h), v: bytes(w.v) } as Antenna })));
+  const antennas = createMemo(() => [...typical(), ...custom()].map((w) => ({ wire: w, antenna: { ...w, h: cutOf(w.h), v: cutOf(w.v) } as Antenna })));
   const antennaOf = (name: string) => antennas().find((a) => a.wire.name === name) ?? antennas()[1];
   const threshold = (s: Sector) => (thresholds[keyOf(s)] ?? thresholds.last ?? 0) + 10 * Math.log10(s.mhz) + s.snr;
   let moving = false;
@@ -162,7 +164,7 @@ export function createSector(map: () => MapView | undefined, online: () => boole
         if (mine !== run) return;
         setAir(String(s.ghz), { free: r.free, gas: r.gas });
         made.set(key, quick ? 0 : r.rough ? Infinity : r.step); // a detail map is always better than a rough one
-        if (!quick && r.seconds > 0.1) setSpeed(120000 / r.seconds / Math.max(1, s.radius / 4) ** 2); // 200000 places, but a file has exact profiles, and long ones need much more time
+        if (!quick && r.seconds > 0.1) setSpeed(120000 / r.seconds / Math.min(30, Math.max(1, s.radius / 4) ** 2)); // 200000 places, but a file has more exact profiles, and long ones need more time
         measure();
       } catch (e) {
         if (mine !== run) return; // a newer calculation is on its way
@@ -272,7 +274,7 @@ export function createSector(map: () => MapView | undefined, online: () => boole
       try {
         const full = new Map<string, Result>();
         const ask = async (q: string) => {
-          const r = await m.call<Result>('link', JSON.parse(q));
+          const r = unpack(await m.call<Result>('link', JSON.parse(q)));
           if (mine === turn) {
             full.set(q, r);
             margins.set(q, r.margin);
@@ -309,15 +311,18 @@ export function createSector(map: () => MapView | undefined, online: () => boole
     id: s.id, key: keyOf(s), e: one(s.site)[0], n: one(s.site)[1], azimuth: s.azimuth, tilt: s.tilt, skew: s.skew, antenna: antennaOf(s.antenna).antenna, edge: s.id === current()?.id,
     budget: s.power + s.gain - s.loss - set.clientLoss + set.clientGain - threshold(s) - Math.max(0, s.power - set.clientPower),
     threshold: threshold(s), snr: s.snr, extra: Math.max(0, s.power - set.clientPower),
-  }))));
+  })).map((v, i) => ({ ...v, reach: reachOf(active()[i], v.budget) }))));
+  /** reachOf is the distance at which there is no link any more, with a reserve of 0.5 dB. It is nothing before the first map. */
+  function reachOf(s: Sector, budget: number): number | undefined {
+    const a = air[String(s.ghz)];
+    return a && keyOf(s) in thresholds ? 1000 * freeRange(budget + 0.5, a.free, a.gas) : undefined;
+  }
   /** short has the sectors with a radius that is much larger than their range on a free path. */
   const short = createMemo(() => views().flatMap((v) => {
-    const s = active().find((x) => x.id === v.id)!, a = air[String(s.ghz)];
-    if (!a || !(keyOf(s) in thresholds)) return [];
-    const range = freeRange(v.budget, a.free, a.gas);
-    return s.radius > 1.2 * range ? [{ name: s.name, range, radius: s.radius }] : [];
+    const s = active().find((x) => x.id === v.id)!, range = (v.reach ?? Infinity) / 1000;
+    return s.radius > 1.2 * range ? [{ name: s.name, range }] : [];
   }));
-  const mode = (): Mode => (set.paint in scales ? set.paint : 'classes');
+  const mode = (): Mode => (set.view in scales ? set.view : 'classes');
   /** stopsOf returns the colours of a smooth scale. */
   const stopsOf = (m: Scale): Stop[] => {
     const v = set.stops[m];
@@ -349,6 +354,43 @@ export function createSector(map: () => MapView | undefined, online: () => boole
     sectors: sectors().map((s) => ({ id: s.id, name: s.name, site: s.site, azimuth: s.azimuth, width: antennas().length ? antennaOf(s.antenna).wire.width : 360, radius: s.radius * 1000, selected: s.id === current()?.id, off: s.off })),
     clients: clients().map((c) => ({ id: c.id, name: c.name, at: c.at, site: siteOf(c.id), selected: c.id === selected(), state: results[c.id]?.result ? verdict(results[c.id]!.result!) : results[c.id]?.error ? 'bad' : 'none' })),
   } : undefined));
+  // ---- the buildings with a link
+
+  const [homes, setHomes] = createSignal<number>();
+  let buildings: { key: string; data: Homes } | undefined, asked = '', counting = 0;
+  /** count shows how many buildings have a link. The server sends the buildings only when the circles change, or the range of a radio. */
+  async function count() {
+    const m = map(), v = untrack(views), mine = ++counting;
+    if (!m || !open() || !v.length) {
+      setHomes(undefined);
+      return;
+    }
+    if (v.some((s) => s.reach === undefined)) return; // the first map comes soon
+    // The range in steps of 25 %, so a small change of the power needs no new data.
+    const circles = v.map((s) => ({ site: [s.e, s.n], radius: Math.min(1000 * active().find((x) => x.id === s.id)!.radius, 500 * 1.25 ** Math.ceil(Math.log(Math.max(500, s.reach!) / 500) / Math.log(1.25))) }));
+    const key = `${version()} ${JSON.stringify(circles)}`;
+    if (buildings?.key !== key) {
+      if (asked === key) return; // the answer calls count
+      asked = key;
+      try {
+        const r = await m.call<{ missing: number; cell: number; cells: string }>('homes', { circles });
+        const data = await homesOf(r);
+        if (asked !== key) return;
+        buildings = { key, data };
+        if (r.missing) window.setTimeout(() => { // the server makes the overviews now
+          if (buildings?.key === key) buildings = undefined;
+          measure();
+        }, 15000);
+      } catch { // the coverage is useful without this number
+        return;
+      } finally {
+        if (asked === key) asked = '';
+      }
+      return count();
+    }
+    const linked = await m.coverage.reached(v, buildings.data, () => mine === counting && open());
+    if (linked !== undefined && mine === counting) setHomes(linked);
+  }
   let shareTimer = 0;
   function measure() {
     if (shareTimer) return;
@@ -356,6 +398,7 @@ export function createSector(map: () => MapView | undefined, online: () => boole
       shareTimer = 0;
       const m = map(), v = untrack(views);
       if (m && open()) setShares(v.length ? m.coverage.shares(v) ?? shares() : undefined);
+      void count();
     }, 150);
   }
   createEffect(on(views, measure));
@@ -379,7 +422,7 @@ export function createSector(map: () => MapView | undefined, online: () => boole
   const toggle = (id: string) => setPlan('sectors', (s) => s.id === id, 'off', (off) => !off);
 
   return {
-    set, setSet, now, put, open, start, close, sectors, active, current, choosePlace, toggle, clients, results, selected, setSelected, adding, setAdding, error, busy, shares, short, antennas, views, marks, siteOf, ghzOf: (client?: string) => sectorOf(client)?.ghz ?? set.ghz,
+    set, setSet, now, put, open, start, close, sectors, active, current, choosePlace, toggle, clients, results, selected, setSelected, adding, setAdding, error, busy, shares, homes, short, antennas, views, marks, siteOf, ghzOf: (client?: string) => sectorOf(client)?.ghz ?? set.ghz,
     antenna: () => (antennas().length ? antennaOf(now().antenna) : undefined),
     aiming: () => open() && (!sectors().length || !!adding()),
     paint, mode, stopsOf, probe, point: setSpot,
@@ -558,11 +601,11 @@ export function createSector(map: () => MapView | undefined, online: () => boole
 export type SectorState = ReturnType<typeof createSector>;
 
 /** Cut draws one plane of an antenna: 0 to 30 dB from the edge to the centre. */
-function Cut(p: { name: string; cut: Uint8Array; start: number }) {
+function Cut(p: { name: string; cut: Float32Array; start: number }) {
   const path = () => {
     let d = '';
     for (let i = 0; i < 360; i += 2) {
-      const r = 27 * Math.max(0, 1 - (p.cut[i] * 0.2) / 30), a = ((i + p.start) * Math.PI) / 180;
+      const r = 27 * Math.max(0, 1 - p.cut[i] / 30), a = ((i + p.start) * Math.PI) / 180;
       d += `${i ? 'L' : 'M'}${(30 + r * Math.cos(a)).toFixed(1)} ${(30 + r * Math.sin(a)).toFixed(1)}`;
     }
     return `${d}Z`;
@@ -584,7 +627,7 @@ function amount(places: number, speed: number): string {
 /** Figures shows the values of the best sector at a place. */
 function Figures(p: { s: SectorState; v: Probe }) {
   const name = () => p.s.sectors().find((x) => x.id === p.v.id)?.name;
-  return <><b>{p.v.deep ? 'below ' : ''}{figure(p.v.signal)} dBm</b><span>SNR {figure(p.v.snr)} dB</span><span>margin {p.v.margin > 0 ? '+' : ''}{figure(p.v.margin)} dB</span><Show when={p.s.active().length > 1}><span>sector {name()}</span></Show></>;
+  return <><b>{figure(p.v.signal)} dBm</b><span>SNR {figure(p.v.snr)} dB</span><span>margin {p.v.margin > 0 ? '+' : ''}{figure(p.v.margin)} dB</span><Show when={p.s.active().length > 1}><span>sector {name()}</span></Show></>;
 }
 
 export function SectorPanel(p: { s: SectorState }) {
@@ -593,7 +636,8 @@ export function SectorPanel(p: { s: SectorState }) {
   let input!: HTMLInputElement;
   const signed = (v: number) => `${v > 0 ? '+' : ''}${v.toFixed(1).replace('-', '\u2212')} dB`;
   const nameOf = (id?: string) => s.sectors().find((x) => x.id === id)?.name;
-  const covered = () => s.shares()?.parts.slice(0, 3).reduce((a, b) => a + b, 0) ?? 0;
+  /** km² with a link */
+  const covered = () => (s.shares()?.parts.slice(0, 3).reduce((a, b) => a + b, 0) ?? 0) * (s.shares()?.area ?? 0);
   const read = async (f?: File) => {
     if (!f) return;
     setProblem('');
@@ -609,7 +653,7 @@ export function SectorPanel(p: { s: SectorState }) {
       {({ grip, fold, folded }) => <>
         <header>
           {grip}
-          <h2>Coverage<Show when={folded() && s.shares()}><span class="short">{Math.round(covered() * 100)} %</span></Show></h2>
+          <h2>Coverage<Show when={folded() && s.shares()}><span class="short">{km2(covered())}</span></Show></h2>
           {fold}
           <button type="button" class="icon" onClick={s.close} aria-label="Close the coverage planner"><svg viewBox="0 0 16 16"><path d="m4 4 8 8m0-8-8 8" /></svg></button>
         </header>
@@ -643,19 +687,22 @@ export function SectorPanel(p: { s: SectorState }) {
               <Show when={s.shares()} fallback={<p class="hint">{s.error() ? '' : 'Calculating'}</p>}>
                 {(v) => (
                   <>
-                    <Show when={s.mode() === 'classes'}><div class="shares" role="img" aria-label={`${Math.round(covered() * 100)} percent of the area has a link`}>
-                      <For each={classes}>{(c, i) => <i style={{ width: `${v().parts[i()] * 100}%`, background: c.color }} />}</For>
+                    <Show when={s.mode() === 'classes'}><div class="shares" role="img" aria-label={`${km2(covered())} have a link`}>
+                      <For each={classes}>{(c, i) => <i style={{ width: `${(100 * v().parts[i()] * v().area) / (covered() || 1)}%`, background: c.color }} />}</For>
                     </div></Show>
                     <Show when={s.mode() === 'classes'} fallback={<>
                       <Legend mode={s.mode() as Scale} stops={s.stopsOf(s.mode() as Scale)} />
-                      <dl><div class="row"><dt>With a link</dt><dd>{(covered() * 100).toFixed(1)} % <em>{(covered() * v().area).toFixed(1)} km²</em></dd></div></dl>
                     </>}>
                     <dl class="legend-list">
-                      <For each={classes}>{(c, i) => <div class="row"><dt><i style={{ background: c.color }} />{c.name}</dt><dd>{(v().parts[i()] * 100).toFixed(1)} % <em>{(v().parts[i()] * v().area).toFixed(1)} km²</em></dd></div>}</For>
+                      <For each={classes}>{(c, i) => <div class="row"><dt><i style={{ background: c.color }} />{c.name}</dt><dd>{km2(v().parts[i()] * v().area)}</dd></div>}</For>
                     </dl>
                     </Show>
-                    <Show when={v().parts[3] > 0.01}><p class="note">{Math.round(v().parts[3] * 100)} % of the area has no terrain data.</p></Show>
-                    <For each={s.short()}>{(x) => <p class="note">{s.active().length > 1 ? `Sector ${x.name}: without` : 'Without'} obstacles, this radio reaches {x.range < 10 ? x.range.toFixed(1) : Math.round(x.range)} km. The radius is {x.radius} km, so the outer part has no link.</p>}</For>
+                    <dl class="sums">
+                      <div class="row"><dt>Covered area</dt><dd>{km2(covered())}</dd></div>
+                      <Show when={s.homes() !== undefined}><div class="row" title="An estimate from the terrain data. Buildings that touch each other count as one. The signal is for the height of the typical client."><dt>Covered buildings</dt><dd>{whole(s.homes()!)}</dd></div></Show>
+                    </dl>
+                    <Show when={v().parts[3] > 0.01}><p class="note">{Math.round(v().parts[3] * 100)} % of the area in range has no terrain data.</p></Show>
+                    <For each={s.short()}>{(x) => <p class="note">{s.active().length > 1 ? `Sector ${x.name}: without` : 'Without'} obstacles, this radio reaches {x.range < 10 ? x.range.toFixed(1) : Math.round(x.range)} km.</p>}</For>
                   </>
                 )}
               </Show>
@@ -781,7 +828,7 @@ export function SectorPanel(p: { s: SectorState }) {
               <Field label="Power" unit="dBm" min={-50} max={80} step={1} value={s.now().power} onChange={(power) => s.put({ power })} />
               <Field label="Frequency" unit="GHz" min={0.03} max={100} value={s.now().ghz} onChange={(ghz) => s.put({ ghz })} />
               <Field label="Cable loss" unit="dB" min={0} max={100} step={0.1} value={s.now().loss} onChange={(loss) => s.put({ loss })} />
-              <Field label="Radius" unit="km" min={0.1} max={60} step={0.5} value={s.now().radius} onChange={(radius) => {
+              <Field label="Radius" unit="km" min={0.1} max={250} step={0.5} value={s.now().radius} onChange={(radius) => {
                 s.put({ radius });
                 put('fileStep', Math.max(1, Math.round(radius)));
               }} />
@@ -801,7 +848,7 @@ export function SectorPanel(p: { s: SectorState }) {
             </div>
             <details>
               <summary>Colours</summary>
-              <Palette mode={s.mode()} stops={s.mode() === 'classes' ? [] : s.stopsOf(s.mode() as Scale)} own={set.own} onMode={(v) => put('paint', v)} onStops={(v) => put('stops', { [s.mode()]: v })} onOwn={(v) => put('own', v)} />
+              <Palette mode={s.mode()} stops={s.mode() === 'classes' ? [] : s.stopsOf(s.mode() as Scale)} own={set.own} onMode={(v) => put('view', v)} onStops={(v) => put('stops', { [s.mode()]: v })} onOwn={(v) => put('own', v)} />
               <label class="strength"><span>Strength of the colours</span><input type="range" min="0.15" max="0.9" step="0.05" value={set.opacity} onInput={(e) => put('opacity', e.currentTarget.valueAsNumber)} /></label>
             </details>
             <Choice label="Trees in the calculation" value={set.trees} options={treeModes} onChange={(v) => put('trees', v)} />

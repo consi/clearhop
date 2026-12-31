@@ -229,7 +229,7 @@ func TestTiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.mu.Lock()
-	version := f.packStamp(h.id)
+	version := f.around(h.id).sum()
 	f.mu.Unlock()
 	x, err := readPack(packPath(files, h.id), version, 0, 3)
 	if want := r.encode(packLevel); err != nil || len(want.Plane[Terrain]) == 0 || !bytes.Equal(x.Plane[Terrain], want.Plane[Terrain]) || !bytes.Equal(x.Plane[Quality], want.Plane[Quality]) {
@@ -345,6 +345,9 @@ func TestNewTile(t *testing.T) {
 	if !ok || r == nil || r.Terrain[0] == ridgeline.NoRelief {
 		t.Error("the new tile has no relief")
 	}
+	if h, ok := e.Homes(id); !ok || h == nil {
+		t.Error("the new tile has no numbers of buildings")
+	}
 	// An empty overview from an older version is repaired.
 	i, err := os.Stat(id.Path(dir))
 	if err != nil {
@@ -360,11 +363,76 @@ func TestNewTile(t *testing.T) {
 	}
 	const n = overviewSize * overviewSize
 	l.relief = &ridgeline.Relief{Solid: make([]uint8, n), Crown: make([]uint8, n), Trees: make([]uint8, n)}
+	l.homes = make([]uint8, n)
 	if err := os.WriteFile(overviewPath(files, id), l.bytes(s), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if l, err := e.prepare(t.Context(), st, id, s); err != nil || examine(st, id, l) != nil {
+	if l, _, err := e.prepare(t.Context(), st, id, s); err != nil || examine(st, id, l) != nil {
 		t.Error("the empty overview stays:", err)
+	}
+}
+
+// A change of one tile keeps what comes from the other tiles, and nothing else.
+func TestRefresh(t *testing.T) {
+	dir, st := testStore(t)
+	e := start(t, st, t.TempDir())
+	ready(t, e)
+	west, east := ridgeline.TileID{E: 30, N: 32}, ridgeline.TileID{E: 31, N: 32}
+	b := east.Bounds()
+	x, y := int(b.MinE)/Size, int(b.MaxN)/Size-1
+	keys := []Key{{0, uint16(x + 1), uint16(y)}, {0, uint16(x), uint16(y)}, {6, uint16(x >> 6), uint16(y >> 6)}} // the last two need the west tile
+	var old [3]*Tile
+	for i, k := range keys {
+		var err error
+		if old[i], err = e.Tile(t.Context(), k); err != nil || len(old[i].Plane[Terrain]) == 0 {
+			t.Fatal("no tile:", err)
+		}
+	}
+	r, _ := e.Relief(east)
+	w, _ := e.Relief(west)
+	if err := os.Chtimes(west.Path(dir), time.Now(), time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := e.Refresh(); !ok || err != nil {
+		t.Fatal("the change was not found:", err)
+	}
+	ready(t, e)
+	for i, k := range keys {
+		v, err := e.Tile(t.Context(), k)
+		if err != nil || (v == old[i]) != (i == 0) || !bytes.Equal(v.Plane[Terrain], old[i].Plane[Terrain]) {
+			t.Errorf("tile %v: %v, the same: %v", k, err, v == old[i])
+		}
+	}
+	if v, _ := e.Relief(east); v == nil || v != r {
+		t.Error("the relief of the other tile was lost")
+	}
+	if v, _ := e.Relief(west); v == nil || v == w {
+		t.Error("the relief of the new tile is old")
+	}
+}
+
+// The fine levels stay below the limit of the memory, and the levels in use stay.
+func TestFineLevels(t *testing.T) {
+	_, st := testStore(t)
+	e, err := New(st, Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := (&layer{overviewSize, make([]int16, overviewSize*overviewSize), make([]uint16, overviewSize*overviewSize), make([]uint8, overviewSize*overviewSize), make([]uint8, overviewSize*overviewSize/4), nil, nil}).levels()
+	first := ridgeline.TileID{}
+	e.ready[first], e.tiles[first] = o, stamp{}
+	for i := range 100 {
+		e.keep(ridgeline.TileID{E: i}, o, overviewLevel)
+		if l, wait := e.level(first, coarseLevel-1); l == nil || wait {
+			t.Fatal("a level in use is gone after", i)
+		}
+		size := 0
+		for _, f := range e.fine {
+			size += f.l.size()
+		}
+		if size != e.fineMem || size > mostFine {
+			t.Fatalf("%d bytes, expected %d", size, e.fineMem)
+		}
 	}
 }
 
@@ -412,5 +480,94 @@ func TestSmoothLimit(t *testing.T) {
 		if !slices.EqualFunc(v, w, func(a, b int32) bool { return max(a-b, b-a) <= limit }) {
 			t.Error("the error is larger than", limit)
 		}
+	}
+}
+
+// After a change of a neighbour, the engine makes only the tiles at that side again. The files must be the same as new ones.
+func TestPacks(t *testing.T) {
+	dir, st := testStore(t)
+	finish := func(e *Engine) {
+		t.Helper()
+		for wait := time.Now(); ; time.Sleep(20 * time.Millisecond) {
+			e.mu.Lock()
+			n := len(e.tiles) - len(e.packed)
+			e.mu.Unlock()
+			if n == 0 {
+				return
+			}
+			if time.Since(wait) > time.Minute {
+				t.Fatal("no packs")
+			}
+		}
+	}
+	files, fresh := t.TempDir(), t.TempDir()
+	e := start(t, st, files)
+	finish(e)
+	east := ridgeline.TileID{E: 31, N: 32}
+	first, err := os.ReadFile(packPath(files, east))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(ridgeline.TileID{E: 30, N: 32}.Path(dir)); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := e.Refresh(); !ok || err != nil {
+		t.Fatal("the change was not found:", err)
+	}
+	finish(e)
+	finish(start(t, st, fresh))
+	for _, path := range []string{packPath("", east), overviewPath("", east)} {
+		a, e1 := os.ReadFile(filepath.Join(files, path))
+		b, e2 := os.ReadFile(filepath.Join(fresh, path))
+		if e1 != nil || e2 != nil || !bytes.Equal(a, b) || bytes.Equal(a, first) {
+			t.Error("different files:", path, e1, e2)
+		}
+	}
+	var a, b around
+	b[3] = stamp{1, 1} // in the west
+	b[8] = stamp{1, 1} // in the north-east
+	n := 0
+	for i := range packSide * packSide {
+		if !a.same(b, i%packSide, i/packSide) {
+			n++
+		}
+	}
+	if n != packSide+1 {
+		t.Error(n, "tiles need the neighbours")
+	}
+}
+
+// The cells of a coarser level come from the finer one, and they must be the same as those from the block.
+func TestCoarser(t *testing.T) {
+	_, st := testStore(t)
+	cur := st.Cursor()
+	defer cur.Close()
+	corner := ridgeline.TileID{E: 31, N: 32}.Bounds()
+	a, b := new(cells), new(cells)
+	area := ridgeline.Bounds{MinE: corner.MinE - 500, MinN: corner.MaxN - side - 100, MaxE: corner.MinE + 500, MaxN: corner.MaxN}
+	n, partial := 0, 0
+	for q, err := range cur.Blocks(t.Context(), area) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.reduce(q, maskLevel); err != nil {
+			t.Fatal(err)
+		}
+		for level := maskLevel + 1; level <= blockShift; level++ {
+			a.coarser()
+			if _, err := b.reduce(q, level); err != nil {
+				t.Fatal(err)
+			}
+			m := 1 << (2 * (blockShift - level))
+			if !slices.Equal(a.t[:m], b.t[:m]) || !slices.Equal(a.o[:m], b.o[:m]) || !slices.Equal(a.m[:m], b.m[:m]) || !slices.Equal(a.c[:m], b.c[:m]) {
+				t.Fatalf("block %v %v: level %d is different", q.E, q.N, level)
+			}
+		}
+		if n++; q.Partial() {
+			partial++
+		}
+	}
+	if n == 0 || partial == 0 {
+		t.Error(n, "blocks,", partial, "with places without data")
 	}
 }

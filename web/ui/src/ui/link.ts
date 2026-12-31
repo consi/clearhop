@@ -90,6 +90,16 @@ export interface Result {
   profile: Profile;
 }
 
+/** unpack changes the profile from the server, which has differences between whole numbers, to m. */
+export function unpack(r: Result): Result {
+  const sums = (l: number[], unit: number) => {
+    let sum = 0;
+    return l.map((v) => (sum += v) / unit);
+  };
+  const { at, terrain, object, kind } = r.profile;
+  return { ...r, profile: { at: sums(at, 1), terrain: sums(terrain, 10), object: sums(object, 10), kind } };
+}
+
 export type Verdict = 'good' | 'weak' | 'bad';
 
 export function verdict(r: Result): Verdict {

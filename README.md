@@ -94,7 +94,8 @@ The server can run at the same time. It finds the changes without a restart. `im
   - A client uses the best sector, or the one that you select for it.
   - A sector without its mark is a draft: it stays in the plan, but the calculations ignore it. On the map, press the number of the selected sector to switch it.
   - Move the pointer over the coverage to read the signal, the signal-to-noise ratio and the margin. Press a place to keep its values on the map. This is not a client. Press the mark to remove it.
-  - Under "Colours", the map shows classes, or a smooth scale of the margin, the signal or the signal-to-noise ratio. You can change the limits and the colours, and save your own palettes. KMZ and PNG files have the same colours.
+  - The summary shows the covered area and the number of covered buildings. A building in the reach of two sectors counts one time. The number is an estimate from the elevation data: buildings that touch each other count as one, and large sheds count too.
+  - Under "Colours", the map shows a smooth scale of the margin, the signal or the signal-to-noise ratio, or classes of the margin. You can change the limits and the colours, and save your own palettes. KMZ and PNG files have the same colours.
   - Typical antennas: sectors, omnidirectional antennas, a dipole, a ground plane, Yagis and an isotropic antenna. The Yagis have horizontal elements. For vertical ones, set the skew to 90°.
   - Export: KMZ, GeoTIFF, PNG, CSV. The map does not calculate interference between sectors.
 - **Positions:** you can write or paste the position of each site, mast and client, and copy it in the format that you select. The search reads the same formats: degrees (`52.4321, 19.4621`, `52°25'55.56"N 19°27'43.56"E`), EPSG:2180, PL-2000, UTM, a Maidenhead locator (`JO92RK`), or an address from Google Maps or OpenStreetMap.

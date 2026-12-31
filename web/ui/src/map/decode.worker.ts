@@ -6,26 +6,41 @@ import { COVER, OBJECTS, QUALITY, SHAPE_LEVEL, TERRAIN, type Decoded } from './t
 
 loadModels(Uint8Array.from(atob(modelData.slice(modelData.indexOf(',') + 1)), (c) => c.charCodeAt(0)));
 
-// Half floats: a table for the exponent makes this fast in browsers without Float16Array.
+// Half floats: tables for the sign and the exponent make this fast in browsers without Float16Array. The mantissa moves to the
+// right by the value of shift, and the sum with the value of start is the result.
 const word = new Float32Array(1), wordBits = new Int32Array(word.buffer);
+const start = new Uint16Array(512), shift = new Uint8Array(512).fill(24);
+for (let i = 0; i < 512; i++) {
+  const sign = (i & 256) << 7, e = (i & 255) - 112;
+  start[i] = sign | (e >= 31 ? 0x7bff : e > 0 ? e << 10 : e < -10 ? 0 : 0x800000 >> (14 - e));
+  if (e < 31 && e >= -10) shift[i] = e > 0 ? 13 : 14 - e;
+}
 function half(v: number): number {
   word[0] = v;
-  const b = wordBits[0], sign = (b >> 16) & 0x8000, e = ((b >> 23) & 255) - 112;
-  if (e <= 0) return e < -10 ? sign : sign | (((b & 0x7fffff) | 0x800000) >> (14 - e));
-  if (e >= 31) return sign | 0x7bff;
-  return sign | (e << 10) | ((b >> 13) & 0x3ff);
+  const b = wordBits[0], i = b >>> 23;
+  return start[i] + ((b & 0x7fffff) >> shift[i]);
 }
 
-/** slopes writes height, slope to the east, slope to the south and one more value for each cell without the outer margin. */
-function slopes(v: Int32Array, n: number, cell: number, base: number, extra: (x: number, y: number) => number): Uint16Array {
+/** slopes writes height, slope to the east, slope to the south and the value last for each cell without the outer margin. */
+function slopes(v: Int32Array, n: number, cell: number, base: number, last: number): Uint16Array {
   const w = n - 2, o = new Uint16Array(w * w * 4), k = 1 / (800 * cell); // cm -> m, and the weights 1 2 1 on both sides
   for (let y = 0, j = 0; y < w; y++) {
-    for (let x = 0, i = (y + 1) * n + 1; x < w; x++, i++, j += 4) {
-      const a = v[i - n - 1], b = v[i - n], c = v[i - n + 1], d = v[i - 1], f = v[i + 1], g = v[i + n - 1], h = v[i + n], m = v[i + n + 1];
-      o[j] = half(v[i] / 100 - base);
-      o[j + 1] = half((c + 2 * f + m - a - 2 * d - g) * k);
-      o[j + 2] = half((g + 2 * h + m - a - 2 * b - c) * k);
-      o[j + 3] = extra(x, y);
+    // The sums and the differences of three columns. Each step to the east needs only one new column.
+    let i = (y + 1) * n + 1, mid = v[i];
+    let s0 = v[i - n - 1] + 2 * v[i - 1] + v[i + n - 1], s1 = v[i - n] + 2 * mid + v[i + n];
+    let d0 = v[i + n - 1] - v[i - n - 1], d1 = v[i + n] - v[i - n];
+    for (const end = j + 4 * w; j < end; j += 4) {
+      i++;
+      const a = v[i - n], b = v[i], c = v[i + n], s2 = a + 2 * b + c, d2 = c - a;
+      o[j] = half(mid / 100 - base);
+      o[j + 1] = half((s2 - s0) * k);
+      o[j + 2] = half((d0 + 2 * d1 + d2) * k);
+      o[j + 3] = last;
+      mid = b;
+      s0 = s1;
+      s1 = s2;
+      d0 = d1;
+      d1 = d2;
     }
   }
   return o;
@@ -65,13 +80,14 @@ function decode(b: Uint8Array): Decoded {
       o.low = low / 100;
       o.high = high / 100;
       o.base = Math.round((o.low + o.high) / 2);
-      o.terrain = slopes(v, size, cell, o.base, mask ? (x, y) => (has(x, y) ? ONE : 0) : () => ONE);
+      o.terrain = slopes(v, size, cell, o.base, ONE);
+      if (mask) for (let y = 0, i = 3; y < size - 2; y++) for (let x = 0; x < size - 2; x++, i += 4) if (!has(x, y)) o.terrain[i] = 0;
     } else if (plane === OBJECTS) {
       o.objects = null;
       if (!n) continue;
       const l = Math.max(1, level), size = (SIZE >> (l - level)) + 2 * APRON, v = decodeSmooth(d, 0, size, APRON);
       for (let i = 0; i < v.length; i++) if (v[i] < 100) v[i] = 0; // the noise of the coding
-      o.objects = slopes(v, size, 2 ** l, 0, () => 0);
+      o.objects = slopes(v, size, 2 ** l, 0, 0);
       o.objectSize = size - 2;
       heights = v;
     } else if (plane === COVER) {
@@ -89,10 +105,10 @@ function decode(b: Uint8Array): Decoded {
   if (level <= SHAPE_LEVEL && o.objects !== undefined && o.cover !== undefined) {
     const cells: Cells = { level, x: o.x, y: o.y };
     if (heights && o.cover) { // the height of each cell and its land cover, without the margins
-      const n = o.objectSize - 2, v = (cells.data = new Uint16Array(n * n)), c = o.cover, w = n + 2 * APRON, each = (o.coverSize - 2) / n;
+      const n = o.objectSize - 2, v = (cells.data = new Uint16Array(n * n)), c = o.cover, w = n + 2 * APRON, fine = n > o.coverSize - 2 ? 1 : 0; // two cells for each cell of the land cover
       for (let y = 0, i = 0; y < n; y++) {
-        const row = (Math.floor(y * each) + 1) * o.coverSize + 1;
-        for (let x = 0, j = (y + APRON) * w + APRON; x < n; x++, i++, j++) v[i] = (Math.min(32767, heights[j]) << 1) | (c[row + Math.floor(x * each)] === BUILDING ? 1 : 0);
+        const row = ((y >> fine) + 1) * o.coverSize + 1;
+        for (let x = 0, j = (y + APRON) * w + APRON; x < n; x++, i++, j++) v[i] = (Math.min(32767, heights[j]) << 1) | (c[row + (x >> fine)] === BUILDING ? 1 : 0);
       }
     }
     shaper?.postMessage(cells, cells.data ? [cells.data.buffer] : []);

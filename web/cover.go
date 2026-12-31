@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"runtime"
 	"slices"
@@ -45,18 +46,48 @@ type coverResult struct {
 	Gas  float64 `json:"gas"`
 }
 
-// Coding of the values in a coverage map. 0 = no value.
+// mostRadius is the largest radius of a coverage in m. It is more than the radio horizon of a mast of 200 m on the highest mountains.
+const mostRadius = 250e3
+
+// coverPoints is the number of places from the centre to the edge of a usual map.
+const coverPoints = 250
+
+// Coding of the values in a coverage map. A map has only the excess loss: without the free space and the gas, because the browser
+// adds them for each pixel. So large steps are not visible on open land, where only the distance changes the loss.
 const (
-	lossStart   = 50. // dB for the value 1
-	lossStep    = .6
-	lossMost    = 255 // this loss or more: no radio can use it
-	coverPoints = 250 // places from the centre to the edge
+	excessStart = -40. // dB for the value 1; 0 = no value
+	excessUnit  = .02  // dB, the smallest step. All steps are a multiple of it
+	angleMost   = 511  // the value for straight up, from the value angleZero
+	angleZero   = 512
 )
 
-// angleCode changes an elevation in degrees to a byte. The steps are small near the horizontal, where the beams of the antennas
-// are, and up to 1.4 degrees for the directions straight up and down. web/ui/src/map/coverage.ts has the other direction.
-func angleCode(el float64) byte {
-	return byte(128 + math.Round(math.Copysign(127*math.Sqrt(math.Min(1, math.Abs(el)/90)), el)))
+// excessStep returns the step in dB for a map. The first maps are only for a moment, so they are small and arrive fast. A map of a
+// small part gets small steps, because there one step would be a large area with a visible edge.
+func excessStep(pass byte, step float64) float64 {
+	switch pass {
+	case 0:
+		return .6
+	case 1:
+		return .2
+	case passDetail:
+		return excessUnit * math.Max(1, math.Min(5, math.Round(step/2.5)))
+	}
+	return .1
+}
+
+// angleCode changes an elevation in degrees to a number from 1 to 1023. The steps are small near the horizontal, where the beams
+// of the antennas are. web/ui/src/map/coverage.ts has the other direction.
+func angleCode(el float64) int {
+	return angleZero + int(math.Round(math.Copysign(angleMost*math.Sqrt(math.Min(1, math.Abs(el)/90)), el)))
+}
+
+// planes has a sequence of values as the differences to the value before, with the high bytes and the low bytes separate. So
+// the high bytes are almost all 0, and need no space after the compression.
+type planes struct{ high, low []byte }
+
+func (o *planes) add(difference int) {
+	v := uint16(difference<<1) ^ uint16(int16(difference)>>15) // small numbers for both signs
+	o.high, o.low = append(o.high, byte(v>>8)), append(o.low, byte(v))
 }
 
 // cover sends the map three times: first very coarse, then finer, so the browser shows a result at once.
@@ -78,12 +109,17 @@ func (q *session) cover(ctx, session context.Context, r request, run func(contex
 // lossGrid is the path loss in a rectangle with full precision, for isotropic antennas. The places are a number of steps from the
 // site, so grids with different steps have places in common.
 type lossGrid struct {
+	unit            float64 // step of the excess loss in the messages, dB
 	w, h            int
 	east, north     int // the first place, in steps from the site
 	west, top, step float64
 	samples         int // see link.Area
 	rough           bool
 	received, angle []float32 // dBm for a power of 0 dBm, and degrees above the horizontal
+	// For a map that went to a browser: its number, its pass, and the rows that are certainly there.
+	id   uint32
+	pass byte
+	sent int
 }
 
 func (g *lossGrid) add(r link.Row) {
@@ -92,6 +128,21 @@ func (g *lossGrid) add(r link.Row) {
 		g.received, g.angle = make([]float32, 0, g.w*g.h), make([]float32, 0, g.w*g.h)
 	}
 	g.received, g.angle = append(g.received, r.Received...), append(g.angle, r.Elevation...)
+}
+
+// shared returns the columns and the rows of another grid whose places are also in the sent rows of g.
+func (g *lossGrid) shared(o *lossGrid) (columns, rows []bool) {
+	k := o.step / g.step
+	columns, rows = make([]bool, o.w), make([]bool, o.h)
+	for i := range columns {
+		x := float64(o.east+i) * k
+		columns[i] = x == math.Trunc(x) && int(x) >= g.east && int(x) < g.east+g.w
+	}
+	for j := range rows {
+		y := float64(o.north-j) * k
+		rows[j] = y == math.Trunc(y) && int(y) <= g.north && int(y) > g.north-g.sent
+	}
+	return
 }
 
 // known gives the values of the grid to the calculation of another grid around the same site. The grid can be incomplete. A value
@@ -185,6 +236,26 @@ func (c *lossCache) known(k lossKey, a link.Area) func(east, north int) (float32
 	}
 }
 
+// base returns the grid that has the most places of an area, from those with the given numbers and step of the excess loss.
+func (c *lossCache) base(k lossKey, a link.Area, unit float64, ids []uint32) (best *lossGrid) {
+	c.Lock()
+	defer c.Unlock()
+	most := 0.
+	for _, x := range c.grids {
+		g, w := x.grid, a.Window
+		if x.key != k || g.sent == 0 || g.unit != unit || !slices.Contains(ids, g.id) || g.known(a) == nil {
+			continue
+		}
+		width := math.Min(w.MaxE, g.west+float64(g.w)*g.step) - math.Max(w.MinE, g.west)
+		height := math.Min(w.MaxN, g.top) - math.Max(w.MinN, g.top-float64(g.sent)*g.step)
+		part := math.Min(1, a.Step/g.step) // of the places on an axis
+		if n := math.Max(0, width) * math.Max(0, height) * part * part; n > most {
+			most, best = n, g
+		}
+	}
+	return best
+}
+
 func (c *lossCache) put(k lossKey, g *lossGrid) {
 	c.Lock()
 	defer c.Unlock()
@@ -212,8 +283,8 @@ func (s *Server) prepare(p coverQuery) (tx link.Site, radio link.Radio, area lin
 	if err != nil {
 		return
 	}
-	if !(p.Radius >= 100 && p.Radius <= 60e3) {
-		return tx, radio, area, errors.New("the radius must be from 0.1 to 60 km")
+	if !(p.Radius >= 100 && p.Radius <= mostRadius) {
+		return tx, radio, area, fmt.Errorf("the radius must be from 0.1 to %g km", mostRadius/1000)
 	}
 	if !(p.Height >= 0 && p.Height <= 500 && p.ClientHeight >= 0 && p.ClientHeight <= 500) {
 		return tx, radio, area, errors.New("the antenna heights must be from 0 to 500 m")
@@ -263,7 +334,7 @@ func (q *session) runCover(ctx context.Context, r request) (o coverResult, err e
 		a.Step *= k
 		a.Rough = i < 2 || a.Radius > roughRadius
 		a.Known = last.known(a)
-		g := &lossGrid{step: a.Step, samples: a.Samples, rough: a.Rough}
+		g := &lossGrid{step: a.Step, samples: a.Samples, rough: a.Rough, id: uint32(r.ID), pass: byte(i)}
 		// the parts of the work in the three passes
 		from, to := [3]float64{0, .02, .25}[i], [3]float64{.02, .25, 1}[i]
 		if p.Quick {
@@ -278,7 +349,7 @@ func (q *session) runCover(ctx context.Context, r request) (o coverResult, err e
 		if err != nil {
 			return o, err
 		}
-		err = q.sendCover(ctx, uint32(r.ID), byte(i), tx, radio, a, g, func(v float64) { q.progress(r.ID, from+(to-from)*v) })
+		err = q.sendCover(ctx, tx, radio, a, g, last, func(v float64) { q.progress(r.ID, from+(to-from)*v) })
 		done()
 		if err != nil {
 			return o, err
@@ -338,8 +409,20 @@ func (q *session) runDetail(ctx context.Context, r request) (o coverResult, err 
 	// A movement of the map or a zoom calculates only the new places.
 	key := q.s.lossKey(p.coverQuery)
 	area.Known = q.details.known(key, area)
-	g := &lossGrid{step: area.Step, samples: area.Samples}
-	err = q.sendCover(ctx, uint32(r.ID), passDetail, tx, radio, area, g, func(v float64) { q.progress(r.ID, v) })
+	q.mu.Lock()
+	base := q.details.base(key, area, excessStep(passDetail, area.Step), q.held)
+	q.mu.Unlock()
+	if all := area.Known; base != nil { // the browser copies the places of the base, so they must have the same values here
+		first := base.known(area)
+		area.Known = func(e, n int) (float32, float32, bool) {
+			if v, angle, ok := first(e, n); ok {
+				return v, angle, true
+			}
+			return all(e, n)
+		}
+	}
+	g := &lossGrid{step: area.Step, samples: area.Samples, id: uint32(r.ID), pass: passDetail}
+	err = q.sendCover(ctx, tx, radio, area, g, base, func(v float64) { q.progress(r.ID, v) })
 	if len(g.received) > 0 { // also a part of the map is useful for the next one
 		q.details.put(key, g)
 	}
@@ -368,61 +451,108 @@ func (q *session) turn(ctx context.Context, id int, room chan struct{}) (done fu
 	}
 }
 
+// mostBases is the number of detail maps that can be a base for the next one. The browser keeps one more, because the first rows
+// of the next map remove the oldest one there. Also in ui/src/map/rows.ts.
+const mostBases = 5
+
+// sendRows sends some rows of a map. The browser must have the same bases as q.held, so no rows of a stopped map can follow the
+// first rows of the next one: begin stops the old map before the new one starts, and the lock keeps the test and the sending
+// together.
+func (q *session) sendRows(ctx context.Context, g *lossGrid, b []byte, end int) error {
+	q.maps.Lock()
+	defer q.maps.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := q.send(ctx, websocket.MessageBinary, b); err != nil {
+		return err
+	}
+	if g.sent = end; g.pass == passDetail {
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		if !slices.Contains(q.held, g.id) {
+			q.held = append(q.held, g.id)
+			q.held = q.held[max(0, len(q.held)-mostBases):]
+		}
+	}
+	return nil
+}
+
 // packers keeps the compressors, because a new one needs 1 MB of memory.
 var packers = sync.Pool{New: func() any {
 	w, _ := flate.NewWriter(nil, 6)
 	return w
 }}
 
-// sendCover sends one map in parts of some rows.
-func (q *session) sendCover(ctx context.Context, id uint32, pass byte, tx link.Site, radio link.Radio, area link.Area, g *lossGrid, progress func(float64)) error {
-	var loss, angle []byte
-	first, rows, width := 0, 0, 0
+// sendCover sends one map in parts of some rows. The browser already has the places that are in the base, so they are not in the
+// messages. The base can be nil. A base with another step of the excess loss is not useful, because its places have another rounding.
+func (q *session) sendCover(ctx context.Context, tx link.Site, radio link.Radio, area link.Area, g, base *lossGrid, progress func(float64)) error {
+	var loss, angle planes
+	var columns, known []bool
+	rows := 0
 	last := time.Now()
-	var west, north float64
+	g.unit = excessStep(g.pass, area.Step)
+	free, gas := propagation.FreeSpace(1, radio.GHz), propagation.GasAttenuation(radio.GHz, propagation.StandardAir)
 	noise := radio.Sensitivity()
 	flush := func() error {
 		if rows == 0 {
 			return nil
 		}
 		le := binary.LittleEndian
-		b := append(le.AppendUint32([]byte{msgCover}, id), pass)
-		for _, v := range []float64{west, north, area.Step, noise} {
+		b := append(le.AppendUint32([]byte{msgCover}, g.id), g.pass)
+		for _, v := range []float64{g.west, g.top, area.Step, noise, free, gas, g.unit} {
 			b = le.AppendUint64(b, math.Float64bits(v))
 		}
-		for _, v := range []int{width, g.h, first, rows} {
+		for _, v := range []int{g.w, g.h, g.sent, rows} {
 			b = le.AppendUint16(b, uint16(v))
+		}
+		if known != nil {
+			b = append(le.AppendUint32(b, base.id), base.pass)
+		} else {
+			b = append(b, 0, 0, 0, 0, 0)
 		}
 		z := bytes.NewBuffer(b)
 		w := packers.Get().(*flate.Writer)
 		w.Reset(z)
-		w.Write(loss)
-		w.Write(angle)
+		for _, p := range [][]byte{loss.high, loss.low, angle.high, angle.low} {
+			w.Write(p)
+		}
 		w.Close()
 		packers.Put(w)
-		first, rows, loss, angle, last = first+rows, 0, loss[:0], angle[:0], time.Now()
-		progress(float64(first) / float64(g.h))
-		return q.send(ctx, websocket.MessageBinary, z.Bytes())
+		if err := q.sendRows(ctx, g, z.Bytes(), g.sent+rows); err != nil {
+			return err
+		}
+		rows, last = 0, time.Now()
+		for _, p := range []*planes{&loss, &angle} {
+			p.high, p.low = p.high[:0], p.low[:0]
+		}
+		progress(float64(g.sent) / float64(g.h))
+		return nil
 	}
 	for row, err := range link.Cover(ctx, q.s.st, tx, radio, area) {
 		if err != nil {
 			return err
 		}
-		if width = len(row.Received); row.Index == 0 {
-			west, north = row.West, row.Northing
+		if g.add(row); row.Index == 0 && base != nil && base.id != 0 && base.unit == g.unit && base.known(area) != nil {
+			columns, known = base.shared(g)
 		}
-		g.add(row)
-		var a, b byte // differences to the west compress better
+		old := known != nil && known[row.Index]
+		var a, b int // differences to the west compress better
 		for i, v := range row.Received {
-			var x, y byte
+			var x, y int
 			if !math.IsNaN(float64(v)) {
-				x = byte(math.Max(1, math.Min(lossMost, math.Round((-float64(v)-lossStart)/lossStep)+1)))
+				km := math.Hypot(float64(row.East+i), float64(row.North)) * area.Step / 1000
+				excess := -float64(v) - free - 20*math.Log10(km) - gas*km
+				x = 1 + int(math.Max(0, math.Min(20000, math.Round((excess-excessStart)/g.unit))))
 				y = angleCode(float64(row.Elevation[i]))
 			}
-			loss, angle = append(loss, x-a), append(angle, y-b)
+			if !old || !columns[i] {
+				loss.add(x - a)
+				angle.add(y - b)
+			}
 			a, b = x, y
 		}
-		if rows++; len(loss) > 24<<10 || time.Since(last) > 120*time.Millisecond {
+		if rows++; len(loss.low) > 24<<10 || time.Since(last) > 120*time.Millisecond {
 			if err := flush(); err != nil {
 				return err
 			}

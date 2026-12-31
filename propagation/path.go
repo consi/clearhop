@@ -21,9 +21,12 @@ func FreeSpace(dKm, ghz float64) float64 {
 	return 20 * math.Log10(4*math.Pi*dKm*1000*ghz/SpeedOfLight)
 }
 
+// freeEdge is the diffraction parameter of an edge that has no effect.
+const freeEdge = -.78
+
 // KnifeEdge returns the loss of one knife edge with the diffraction parameter v.
 func KnifeEdge(v float64) float64 {
-	if v <= -0.78 {
+	if v <= freeEdge {
 		return 0
 	}
 	return 6.9 + 20*math.Log10(math.Sqrt((v-.1)*(v-.1)+1)+v-.1)
@@ -73,30 +76,58 @@ func deltaBullington(p *Path, hs, hr float64) float64 {
 	d := p.D[n-1] - p.D[0]
 	tx, rx := max(0, p.TX-hs), max(0, p.RX-hr) // rounding can give a very small negative height
 	rough := bullington(p, p.TX, p.RX, false)
-	smooth := bullington(p, tx, rx, true)
-	return rough + max(0, sphericalEarth(d, tx, rx, p.radius(), p.GHz, p.Pol, p.Sea)-smooth)
+	sphere := sphericalEarth(d, tx, rx, p.radius(), p.GHz, p.Pol, p.Sea)
+	if sphere <= 0 { // the smooth Earth adds nothing, because the Bullington loss is never below 0
+		return rough
+	}
+	return rough + max(0, sphere-bullington(p, tx, rx, true))
 }
 
 // bullington replaces all obstacles with one equivalent edge.
 func bullington(p *Path, tx, rx float64, flat bool) float64 {
 	n := len(p.D)
 	d, c, lam := p.D[n-1]-p.D[0], p.curvature(), SpeedOfLight/p.GHz
-	st, sr, nu := math.Inf(-1), math.Inf(-1), math.Inf(-1)
-	for i := 1; i < n-1; i++ {
-		x := p.D[i] - p.D[0]
-		if x <= 0 || x >= d {
-			continue
-		}
-		h := 500 * c * x * (d - x)
+	ds := p.D[:n-1]
+	height := func(i int, x float64) float64 {
+		h := float64(500 * c * x * (d - x))
 		if !flat {
 			h += p.H[i]
 		}
-		st, sr = max(st, (h-tx)/x), max(sr, (h-rx)/(d-x))
-		nu = max(nu, (h-(tx*(d-x)+rx*x)/d)*math.Sqrt(.002*d/(lam*x*(d-x))))
+		return h
 	}
+	st := math.Inf(-1)
+	for i := 1; i < len(ds); i++ {
+		if x := ds[i] - ds[0]; x > 0 && x < d {
+			st = max(st, (height(i, x)-tx)/x)
+		}
+	}
+	nu := freeEdge
 	if st >= (rx-tx)/d { // the path is blocked
+		sr := math.Inf(-1)
+		for i := 1; i < len(ds); i++ {
+			if x := ds[i] - ds[0]; x > 0 && x < d {
+				sr = max(sr, (height(i, x)-rx)/(d-x))
+			}
+		}
 		b := (rx - tx + sr*d) / (st + sr)
 		nu = (tx + st*b - (tx*(d-b)+rx*b)/d) * math.Sqrt(.002*d/(lam*b*(d-b)))
+	} else {
+		// All obstacles are below the ray. Most of them are far below it, and a comparison of the squares finds them without a root.
+		k := .002 * d / lam
+		most := nu * nu * (1 + 1e-9)
+		for i := 1; i < len(ds); i++ {
+			x := ds[i] - ds[0]
+			if x <= 0 || x >= d {
+				continue
+			}
+			v := height(i, x) - (tx*(d-x)+rx*x)/d
+			if v*v*k > most*x*(d-x) {
+				continue
+			}
+			if v *= math.Sqrt(.002 * d / (lam * x * (d - x))); v > nu {
+				nu, most = v, v*v*(1+1e-9)
+			}
+		}
 	}
 	l := KnifeEdge(nu)
 	return l + (1-math.Exp(-l/6))*(10+.02*d)
@@ -130,8 +161,10 @@ func liftSites(x, h []float64, tx, rx, hs, hr float64) (float64, float64) {
 		if a <= 0 || a >= d {
 			continue
 		}
-		v := h[i] - (tx*(d-a)+rx*a)/d
-		top, at, ar = max(top, v), max(at, v/a), max(ar, v/(d-a))
+		// Only obstacles above the line have an effect.
+		if v := h[i] - (tx*(d-a)+rx*a)/d; v > 0 {
+			top, at, ar = max(top, v), max(at, v/a), max(ar, v/(d-a))
+		}
 	}
 	if top > 0 {
 		hs -= top * at / (at + ar)

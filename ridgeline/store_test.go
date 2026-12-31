@@ -350,12 +350,11 @@ func TestSplice(t *testing.T) {
 	a, _ := parseTile(base, true)
 	b, _ := parseTile(d, true)
 	var x, y Block
-	var sc [gridN * gridN]int32
 	for k := range keep {
 		if !keep[k] {
 			continue
 		}
-		if err := errors.Join(a.decode(k, &x, nil, &sc), b.decode(k, &y, nil, &sc)); err != nil {
+		if err := errors.Join(a.decode(k, &x, nil), b.decode(k, &y, nil)); err != nil {
 			t.Fatal(err)
 		}
 		for j := range BlockSize {
@@ -478,7 +477,6 @@ func TestDamagedBlocks(t *testing.T) {
 	}
 	r := rand.New(rand.NewPCG(7, 8))
 	var b Block
-	var sc [gridN * gridN]int32
 	failed, silent := 0, 0
 	good, err := parseTile(d, true)
 	if err != nil {
@@ -486,7 +484,7 @@ func TestDamagedBlocks(t *testing.T) {
 	}
 	want := make([]Block, good.w*good.h)
 	for k := range want {
-		if err := good.decode(k, &want[k], nil, &sc); err != nil {
+		if err := good.decode(k, &want[k], nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -501,7 +499,7 @@ func TestDamagedBlocks(t *testing.T) {
 			rg.postD[r.IntN(len(rg.postD))] ^= byte(1 + r.IntN(255))
 		}
 		for k := range rg.w * rg.h {
-			if err := rg.decode(k, &b, nil, &sc); err != nil {
+			if err := rg.decode(k, &b, nil); err != nil {
 				if !errors.Is(err, ErrCorrupt) {
 					t.Fatal(err)
 				}
@@ -602,4 +600,95 @@ func TestHighSurface(t *testing.T) {
 	if _, _, err := EncodeTile(t.Context(), s, m); err == nil {
 		t.Fatal("no error for a surface that the pyramid cannot hold")
 	}
+}
+
+// Refresh keeps the blocks of a file that is the same, and it finds a file that changed.
+func TestRefreshKeeps(t *testing.T) {
+	s := testStore(t, Options{})
+	ids, err := s.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := os.ReadFile(ids[0].Path(s.Dir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := WriteTile(dir, ids[0], d); err != nil {
+		t.Fatal(err)
+	}
+	if s, err = Open(dir, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	p := Point{testArea.MinE + 100, testArea.MinN + 100}
+	read := func() (Sample, int) {
+		c := s.Cursor()
+		defer c.Close()
+		v, err := c.At(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v, c.Decoded()
+	}
+	if v, n := read(); !v.HasData() || n != 1 {
+		t.Fatal(v, n)
+	}
+	s.Refresh()
+	if v, n := read(); !v.HasData() || n != 0 {
+		t.Error("the block was lost:", v, n)
+	}
+	if err := os.Chtimes(ids[0].Path(dir), time.Now(), time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	s.Refresh()
+	if v, n := read(); !v.HasData() || n != 1 {
+		t.Error("the new file was not read:", v, n)
+	}
+	if err := os.Remove(ids[0].Path(dir)); err != nil {
+		t.Fatal(err)
+	}
+	s.Refresh()
+	if v, _ := read(); v.HasData() {
+		t.Error("the removed tile is still there")
+	}
+}
+
+// The memory of a block that leaves the cache goes to another block, but never while a cursor uses it.
+func TestBlockMemory(t *testing.T) {
+	st := testStore(t, Options{CacheMB: 1}) // much smaller than the area, so blocks leave it all the time
+	ids, err := st.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	area := ids[0].Bounds()
+	var wg sync.WaitGroup
+	for g := range 6 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r := rand.New(rand.NewPCG(uint64(g), 9))
+			c, alone := st.Cursor(), &Store{dir: st.dir, max: 4, open: map[TileID]*handle{}} // without a cache
+			defer c.Close()
+			w := alone.Cursor()
+			defer alone.Close()
+			defer w.Close()
+			for range 150 {
+				p := randPoint(r, area)
+				for range 20 { // some reads of the same block, with work of the others between them
+					q := Point{p.E + 30*r.Float64(), p.N + 30*r.Float64()}
+					a, e1 := c.At(q)
+					b, e2 := w.At(q)
+					u, e3 := c.Sketch(q)
+					v, e4 := w.Sketch(q)
+					if err := errors.Join(e1, e2, e3, e4); err != nil || a != b || u != v {
+						t.Errorf("%v: %v and %v, without a cache %v and %v (%v)", q, a, u, b, v, err)
+						return
+					}
+					runtime.Gosched()
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }

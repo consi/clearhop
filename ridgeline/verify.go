@@ -151,7 +151,6 @@ func (r *tile) each(ctx context.Context, src Raster, f func(b *Block, k int, t, 
 		go func() {
 			defer wg.Done()
 			var b Block
-			var sc [gridN * gridN]int32
 			var t, o []int32
 			if src != nil {
 				t, o = make([]int32, r.w*BlockSize*BlockSize), make([]int32, r.w*BlockSize*BlockSize)
@@ -168,7 +167,7 @@ func (r *tile) each(ctx context.Context, src Raster, f func(b *Block, k int, t, 
 				}
 				for bx := range r.w {
 					k := by*r.w + bx
-					err := r.decode(k, &b, nil, &sc)
+					err := r.decode(k, &b, nil)
 					if err == nil {
 						err = f(&b, k, t, o)
 					}

@@ -6,6 +6,7 @@ package view
 import (
 	"context"
 	"errors"
+	"sync"
 
 	"github.com/consi/clearhop/ridgeline"
 )
@@ -37,6 +38,12 @@ func (k Key) Bounds() ridgeline.Bounds {
 	return ridgeline.Bounds{MinE: e, MinN: n, MaxE: e + s - 1, MaxN: n + s - 1}
 }
 
+// source returns the area that gives the cells of a tile, with the margin.
+func (k Key) source() ridgeline.Bounds {
+	b, m := k.Bounds(), float64(int(Apron)<<max(k.Level, objectLevel))
+	return ridgeline.Bounds{MinE: b.MinE - m, MinN: b.MinN - m, MaxE: b.MaxE + m, MaxN: b.MaxN + m}
+}
+
 // Each kind of data has the smallest useful cell. Below this level the raster has fewer cells.
 const (
 	objectLevel  = 1 // 2 m
@@ -51,10 +58,18 @@ type grid struct {
 	v               []int32
 }
 
-func newGrid(level, finest, apron int) grid {
+// reset prepares a grid for a level. It uses the old memory again if it is large enough.
+func (g *grid) reset(level, finest, apron int, empty int32) {
 	l := max(level, finest)
 	n := Size>>(l-level) + 2*apron
-	return grid{l, n, apron, make([]int32, n*n)}
+	v := g.v
+	if cap(v) < n*n {
+		v = make([]int32, n*n)
+	}
+	*g = grid{l, n, apron, v[:n*n]}
+	for i := range g.v {
+		g.v[i] = empty
+	}
 }
 
 // raster is one tile before the encoding.
@@ -66,14 +81,17 @@ type raster struct {
 	partial         bool // some data is not ready
 }
 
+// rasters keeps the memory of the rasters, 1.3 MB each. A caller that has the encoded tile can put its raster back.
+var rasters = sync.Pool{New: func() any { return new(raster) }}
+
 func newRaster(level int) *raster {
-	r := &raster{newGrid(level, 0, Apron), newGrid(level, objectLevel, Apron), newGrid(level, maskLevel, 0), newGrid(level, classLevel, 1), newGrid(level, qualityLevel, 0), false}
-	for i := range r.terrain.v {
-		r.terrain.v[i] = noHeight
-	}
-	for i := range r.quality.v {
-		r.quality.v[i] = 255
-	}
+	r := rasters.Get().(*raster)
+	r.terrain.reset(level, 0, Apron, noHeight)
+	r.object.reset(level, objectLevel, Apron, 0)
+	r.mask.reset(level, maskLevel, 0, 0)
+	r.class.reset(level, classLevel, 1, 0)
+	r.quality.reset(level, qualityLevel, 0, 255)
+	r.partial = false
 	return r
 }
 
@@ -91,47 +109,50 @@ func (g *grid) paste(src []int32, w, x0, y0 int) {
 
 // cells has the values of one block for a level from 0 to 6.
 type cells struct {
+	level      int
 	t, o, m, c [64 * 64]int32
+	st, so     [64 * 64]int32 // sums of the heights, for coarser
 	band       [64 * 64]int32
+	bandSide   int // 0 = the tile has no classes
 }
 
 // reduce calculates the mean heights and the most frequent class for each cell of a level.
 func (c *cells) reduce(b *ridgeline.Block, level int) (hasClass bool, err error) {
+	c.level = level
 	n := 64 >> level
-	partial := b.Partial()
 	if level == 0 {
-		for i := range c.t {
-			c.t[i] = b.Terrain(i&63, i>>6)
+		for y := range 64 {
+			copy(c.t[y*64:], b.TerrainRow(y))
 		}
 	} else {
-		half := int32(1) << (2*level - 1)
-		for y := range n {
-			for x := range n {
+		clear(c.st[:n*n])
+		for y := range 64 {
+			row, sums := b.TerrainRow(y), c.st[y>>level*n:][:n]
+			for x := range sums {
 				s := int32(0)
-				for j := y << level; j < (y+1)<<level; j++ {
-					for i := x << level; i < (x+1)<<level; i++ {
-						s += b.Terrain(i, j)
-					}
+				for _, v := range row[x<<level : (x+1)<<level] {
+					s += v
 				}
-				c.t[y*n+x] = (s + half) >> (2 * level)
+				sums[x] += s
 			}
 		}
+		c.roundTerrain()
 	}
 	ol := max(level, objectLevel)
 	on := 64 >> ol
-	for y := range on {
-		for x := range on {
-			s := int32(0)
-			for j := y << ol; j < (y+1)<<ol; j += 2 { // an object cell has a side of 2 m or more
-				for i := x << ol; i < (x+1)<<ol; i += 2 {
-					s += b.Obstacle(i, j)
-				}
+	clear(c.so[:on*on])
+	if b.Obstacles() {
+		for y := 0; y < 64; y += 2 { // an object cell has a side of 2 m or more
+			sums := c.so[y>>ol*on:][:on]
+			for x := 0; x < 64; x += 2 {
+				sums[x>>ol] += b.Obstacle(x, y)
 			}
-			c.o[y*on+x] = s >> (2 * (ol - 1))
 		}
 	}
+	c.roundObjects()
 	ml := max(level, maskLevel)
 	mn := 64 >> ml
+	partial := b.Partial()
 	for i := range mn * mn {
 		c.m[i] = 1
 		if partial {
@@ -150,37 +171,98 @@ func (c *cells) reduce(b *ridgeline.Block, level int) (hasClass bool, err error)
 			}
 		}
 	}
-	bn, err := b.Band(ridgeline.LandCover, c.band[:])
+	c.bandSide, err = b.Band(ridgeline.LandCover, c.band[:])
 	if errors.Is(err, ridgeline.ErrNoData) {
+		c.bandSide = 0
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	cl := max(level, classLevel)
-	cn := 64 >> cl
-	k := max(1, bn/cn)
-	for i := range cn * cn {
+	c.vote()
+	return true, nil
+}
+
+// coarser goes to the next level without the block. It gives the same values as reduce. The level must be maskLevel or more.
+func (c *cells) coarser() {
+	n := 64 >> c.level
+	c.level++
+	h := n / 2
+	for i := range h * h { // this position is never behind the four cells that it needs
+		j := i/h*2*n + i%h*2
+		c.st[i] = c.st[j] + c.st[j+1] + c.st[j+n] + c.st[j+n+1]
+		c.so[i] = c.so[j] + c.so[j+1] + c.so[j+n] + c.so[j+n+1]
+		c.m[i] = c.m[j] | c.m[j+1] | c.m[j+n] | c.m[j+n+1]
+	}
+	c.roundTerrain()
+	c.roundObjects()
+	for i, m := range c.m[:h*h] {
+		if m == 0 {
+			c.t[i] = noHeight
+		}
+	}
+	if c.bandSide > 0 {
+		c.vote()
+	}
+}
+
+func (c *cells) roundTerrain() {
+	n := 64 >> c.level
+	half := int32(1) << (2*c.level - 1)
+	for i, s := range c.st[:n*n] {
+		c.t[i] = (s + half) >> (2 * c.level)
+	}
+}
+func (c *cells) roundObjects() {
+	l := max(c.level, objectLevel)
+	n := 64 >> l
+	for i, s := range c.so[:n*n] {
+		c.o[i] = s >> (2 * (l - 1))
+	}
+}
+
+// vote finds the most frequent class of each cell.
+func (c *cells) vote() {
+	bn := c.bandSide
+	n := 64 >> max(c.level, classLevel)
+	k := max(1, bn/n)
+	for i := range n * n {
+		at := i/n*k*bn + i%n*k
+		first, same := c.band[at], true
+		for y := range k {
+			for _, v := range c.band[at+y*bn:][:k] {
+				same = same && v == first
+			}
+		}
+		if same { // most cells
+			c.c[i] = first & 255
+			continue
+		}
 		var count [256]uint16
 		best := int32(0)
 		for q := range k * k {
-			v := c.band[(i/cn*k+q/k)*bn+i%cn*k+q%k] & 255
+			v := c.band[at+q/k*bn+q%k] & 255
 			if count[v]++; count[v] > count[best] {
 				best = v
 			}
 		}
 		c.c[i] = best
 	}
-	return true, nil
 }
 
 // read makes a raster of a fine level from the blocks of the store.
 func read(ctx context.Context, cur *ridgeline.Cursor, k Key) (*raster, error) {
+	r := newRaster(int(k.Level))
+	if err := r.blocks(ctx, cur, k, k.source()); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+// blocks writes the blocks in an area to the raster of tile k.
+func (r *raster) blocks(ctx context.Context, cur *ridgeline.Cursor, k Key, all ridgeline.Bounds) error {
 	level := int(k.Level)
-	r := newRaster(level)
 	b := k.Bounds()
-	margin := float64(int(Apron) << max(level, objectLevel))
-	all := ridgeline.Bounds{MinE: b.MinE - margin, MinN: b.MinN - margin, MaxE: b.MaxE + margin, MaxN: b.MaxN + margin}
 	west, north := int(b.MinE), int(b.MaxN)
 	c := new(cells)
 	use := func(q *ridgeline.Block) error {
@@ -215,19 +297,19 @@ func read(ctx context.Context, cur *ridgeline.Cursor, k Key) (*raster, error) {
 					err = use(q)
 				}
 				if err != nil {
-					return nil, err
+					return err
 				}
 			}
 		}
-		return r, ctx.Err()
+		return ctx.Err()
 	}
 	for q, err := range cur.Blocks(ctx, all) {
 		if err == nil {
 			err = use(q)
 		}
 		if err != nil {
-			return nil, err
+			return err
 		}
 	}
-	return r, nil
+	return nil
 }

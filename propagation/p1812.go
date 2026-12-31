@@ -186,8 +186,8 @@ func horizons(p *AreaPath, ae float64, arctan bool) (g geometry) {
 	h := p.Terrain
 	ts, rs := h[0]+p.TX, h[n-1]+p.RX
 	g.hs, g.hr = smoothLine(p.D, h)
-	up := func(h, from, x float64) float64 {
-		a := (h-from)/(1000*x) - x/(2*ae)
+	up := func(h, from, x float64) float64 { return (h-from)/(1000*x) - x/(2*ae) }
+	mrad := func(a float64) float64 { // the largest slope also has the largest angle, so only the result needs it
 		if arctan { // P.1812; P.2001 uses the slope
 			a = math.Atan(a)
 		}
@@ -200,7 +200,7 @@ func horizons(p *AreaPath, ae float64, arctan bool) (g geometry) {
 			best, lt = a, i
 		}
 	}
-	g.at = math.Max(best, direct)
+	g.at = mrad(math.Max(best, direct))
 	if best > direct { // beyond the horizon
 		g.ar = math.Inf(-1)
 		for i := 1; i < n-1; i++ {
@@ -208,8 +208,9 @@ func horizons(p *AreaPath, ae float64, arctan bool) (g geometry) {
 				g.ar, lr = a, i
 			}
 		}
+		g.ar = mrad(g.ar)
 	} else {
-		g.ar = up(ts, rs, d)
+		g.ar = mrad(up(ts, rs, d))
 		nu := math.Inf(-1)
 		for i := 1; i < n-1; i++ {
 			x := p.D[i] - p.D[0]

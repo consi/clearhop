@@ -72,6 +72,11 @@ func (r *tile) band(tag string) (*band, error) {
 	if b := r.parsed(tag); b != nil {
 		return b, nil
 	}
+	return r.parse(tag)
+}
+
+// parse is not a part of band, because its defer makes each call slower.
+func (r *tile) parse(tag string) (*band, error) {
 	for _, s := range r.opt {
 		if s.Tag != tag {
 			continue
@@ -273,7 +278,7 @@ func (c *Cursor) BandAt(tag string, p Point) (int32, error) {
 type bandCells struct {
 	same int32 // the value of all cells, or -1
 	n    int   // values on the side of the block
-	v    *[BlockSize * BlockSize]uint8
+	v    []uint8
 }
 
 func (q *bandCells) at(x, y int) int32 {
@@ -286,6 +291,35 @@ func (q *bandCells) at(x, y int) int32 {
 // bandBlock returns the values of a band in block k. They stay valid until the cursor reads the band of another block. It gives
 // ErrNoData if the tile does not have the band.
 func (c *Cursor) bandBlock(r *tile, k int, tag string) (bandCells, error) {
+	// A path reads some samples of the same block one after the other.
+	var l *lastBand
+	switch tag {
+	case LandCover:
+		l = &c.last[0]
+	case TreeDensity:
+		l = &c.last[1]
+	default: // it can use the buffer of the land cover
+		c.last[0] = lastBand{}
+		return c.readBand(r, k, tag)
+	}
+	if l.of != (cacheKey{r, int32(k)}) {
+		q, err := c.readBand(r, k, tag)
+		if err != nil {
+			l.of = cacheKey{}
+			return q, err
+		}
+		l.of, l.cells = cacheKey{r, int32(k)}, q
+	}
+	return l.cells, nil
+}
+
+// lastBand has the result of the last call of bandBlock for a band.
+type lastBand struct {
+	of    cacheKey
+	cells bandCells
+}
+
+func (c *Cursor) readBand(r *tile, k int, tag string) (bandCells, error) {
 	b, err := r.band(tag)
 	if err != nil {
 		return bandCells{}, err
@@ -294,10 +328,10 @@ func (c *Cursor) bandBlock(r *tile, k int, tag string) (bandCells, error) {
 		return bandCells{same: int32(b.flat[k])}, nil
 	}
 	// Paths from one site read almost the same blocks again and again, and models read land cover and density in turn. So there
-	// is space for 8 x 8 blocks of two bands.
-	i := k%r.w&7 | k/r.w&7<<3
+	// is space for 32 x 32 blocks of two bands. A path of some kilometres fits into it.
+	i := k%r.w&31 | k/r.w&31<<5
 	if tag == TreeDensity {
-		i |= 64
+		i |= 1 << 10
 	}
 	q := c.bandBuf[i]
 	if q == nil {
@@ -310,6 +344,9 @@ func (c *Cursor) bandBlock(r *tile, k int, tag string) (bandCells, error) {
 		if err := b.decode(k, v); err != nil {
 			return bandCells{}, err
 		}
+		if len(q.v) != len(v) {
+			q.v = make([]uint8, len(v))
+		}
 		for i, x := range v {
 			if uint32(x) > 255 {
 				return bandCells{}, corrupt("band %s has the value %d", tag, x)
@@ -318,14 +355,14 @@ func (c *Cursor) bandBlock(r *tile, k int, tag string) (bandCells, error) {
 		}
 		q.b, q.k = b, k
 	}
-	return bandCells{-1, b.n, &q.v}, nil
+	return bandCells{-1, b.n, q.v}, nil
 }
 
 // bandBuffer is a band block that a cursor decoded.
 type bandBuffer struct {
 	b *band
 	k int
-	v [BlockSize * BlockSize]uint8
+	v []uint8 // n x n
 }
 
 // ReadBand returns a function that decodes the blocks of a band from a tile in memory, and the number of values on the side of
@@ -390,15 +427,22 @@ func (c *Cursor) Density(p Point) (float64, error) {
 	if err != nil {
 		return 0, err
 	}
-	return b.density(x, y), nil
+	if of, cell := (cacheKey{r, int32(k)}), y>>3<<16|x>>3; of != c.denseOf || cell != c.denseCell {
+		c.dense, c.denseOf, c.denseCell = b.density(x, y), of, cell
+	}
+	return c.dense, nil
 }
 
 // density calculates the tree density at a cell from the obstacles, see DensityFromObstacles.
 func (b *Block) density(x, y int) float64 {
-	n := 0
+	if b.mode == 0 {
+		return coverOf[0]
+	}
+	n, side := 0, BlockSize>>b.oshift
 	for j := y &^ 7; j < y&^7+8; j += 2 {
+		row := b.obj[(j>>b.oshift)*side:][:side]
 		for i := x &^ 7; i < x&^7+8; i += 2 {
-			if b.Obstacle(i, j) >= TreeHeight {
+			if row[i>>b.oshift]*b.oq >= TreeHeight {
 				n++
 			}
 		}

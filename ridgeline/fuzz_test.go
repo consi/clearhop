@@ -12,12 +12,11 @@ import (
 // readAll reads everything in a tile. It accepts errors, but not panics or unlimited work.
 func readAll(t *testing.T, r *tile) {
 	var b Block
-	var sc [gridN * gridN]int32
 	if r.w*r.h > 64 {
 		return
 	}
 	for k := range r.w * r.h {
-		if err := r.decode(k, &b, nil, &sc); err != nil {
+		if err := r.decode(k, &b, nil); err != nil {
 			if !errors.Is(err, ErrCorrupt) {
 				t.Fatalf("block %d: %v is not ErrCorrupt", k, err)
 			}

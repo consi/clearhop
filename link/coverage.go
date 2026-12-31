@@ -38,6 +38,9 @@ type Area struct {
 	Relief func(ridgeline.TileID) (*ridgeline.Relief, bool)
 	// Rough uses the relief also at the receivers. It is 4 times faster again, and good for a first look.
 	Rough bool
+	// Careful reads the blocks at each place where an object can come near the ray, on paths of all lengths. Without it, this ends
+	// at 8 km. It is for files.
+	Careful bool
 	// Window limits the calculation to a part of the circle. The places do not move.
 	Window *ridgeline.Bounds
 	// Known gives values that the caller has from a coarser map of the same area, or false. The place is a number of steps to
@@ -59,6 +62,9 @@ type Row struct {
 	Elevation []float32
 }
 
+// mostSide is the largest number of places on a side of a map. The radius has no limit, because a detail map is a small part of it.
+const mostSide = 40000
+
 // Cover calculates the received power around a sector. If the radio has no climate, it uses the climate of the store. The rows
 // come from north to south. If the loop ends early, all work stops before Cover returns.
 func Cover(ctx context.Context, st *ridgeline.Store, tx Site, r Radio, a Area) iter.Seq2[Row, error] {
@@ -67,7 +73,7 @@ func Cover(ctx context.Context, st *ridgeline.Store, tx Site, r Radio, a Area) i
 			yield(Row{}, err)
 			return
 		}
-		if !(a.Step >= 1) || !(a.Radius >= a.Step) || a.Radius/a.Step > 20000 {
+		if !(a.Step >= 1) || !(a.Radius >= a.Step) {
 			yield(Row{}, errors.New("the step must be 1 m or more, and not more than the radius"))
 			return
 		}
@@ -85,6 +91,10 @@ func Cover(ctx context.Context, st *ridgeline.Store, tx Site, r Radio, a Area) i
 		span, ok := a.span()
 		if !ok {
 			yield(Row{}, errors.New("this part of the map is not in the circle"))
+			return
+		}
+		if span.east-span.west > mostSide || span.north-span.south > mostSide {
+			yield(Row{}, errors.New("the map has too many places: use a larger step or a smaller part"))
 			return
 		}
 		n := a.Workers
@@ -114,6 +124,7 @@ func Cover(ctx context.Context, st *ridgeline.Store, tx Site, r Radio, a Area) i
 			go func() {
 				defer wg.Done()
 				w := worker{engine: newEngine(st.Cursor(), r), tx: tx, a: a}
+				w.total = true
 				defer w.c.Close()
 				for j := range jobs {
 					j.errs[j.square] = w.square(ctx, j.rows, j.square*side, min((j.square+1)*side, width))
@@ -328,7 +339,8 @@ func (w *worker) long(ctx context.Context, p ridgeline.Point, d float64) (bool, 
 			if err != nil {
 				return err
 			}
-			add(at, s.Sample, bands{float32(s.Class), float32(s.Density), float32(s.Terrain)})
+			s.Dist = at
+			w.buf, w.bands = append(w.buf, s.Sample), append(w.bands, bands{float32(s.Class), float32(s.Density), float32(s.Terrain)})
 		}
 		return nil
 	}
@@ -340,19 +352,21 @@ func (w *worker) long(ctx context.Context, p ridgeline.Point, d float64) (bool, 
 	if err := near(ridgeline.SketchStep, nearSector); err != nil {
 		return false, err
 	}
-	end, close := d-nearReceiver, func(float64, *ridgeline.Sample) bool { return false }
+	end, careful := d-nearReceiver, !w.a.Rough && (w.a.Careful || d < longPath)
+	var tx, rx float64 // heights of the antennas above sea level
 	if w.a.Rough {
 		end = d
-	} else if d < longPath {
+	} else if careful {
 		q, err := w.c.At(p)
 		if err != nil {
 			return false, err
 		}
-		tx, rx := s.Terrain+w.tx.Height, q.Terrain+w.a.Receiver.Height
-		close = func(at float64, s *ridgeline.Sample) bool {
-			ray := tx + (rx-tx)*at/d - at*(d-at)/(2*w.r.Radius*1000)
-			return !(s.Surface+slack < ray-ridgeline.FirstFresnel(at, d, w.r.GHz))
-		}
+		tx, rx = s.Terrain+w.tx.Height, q.Terrain+w.a.Receiver.Height
+	}
+	// It gets only the height: with a pointer to the sample, each sample of the relief goes to the heap.
+	close := func(at, surface float64) bool {
+		ray := tx + (rx-tx)*at/d - at*(d-at)/(2*w.r.Radius*1000)
+		return !(surface+slack < ray-ridgeline.FirstFresnel(at, d, w.r.GHz))
 	}
 	for at := float64(nearSector); at < end; at += ridgeline.ReliefStep {
 		s, b, ready := w.rough(a.Lerp(p, at/d))
@@ -360,14 +374,14 @@ func (w *worker) long(ctx context.Context, p ridgeline.Point, d float64) (bool, 
 			return false, nil
 		}
 		// The part of the path up to the next sample goes through up to three cells.
-		read := close(at, &s)
-		for k := 1.; k <= 2 && !read && !w.a.Rough && d < longPath; k++ {
+		read := careful && close(at, s.Surface)
+		for k := 1.; k <= 2 && careful && !read; k++ {
 			to := min(d, at+k*ridgeline.ReliefStep/2)
 			o, _, ready := w.rough(a.Lerp(p, to/d))
 			if !ready {
 				return false, nil
 			}
-			read = close(to, &o)
+			read = close(to, o.Surface)
 		}
 		if read {
 			if err := near(at, min(end, at+ridgeline.ReliefStep)); err != nil {

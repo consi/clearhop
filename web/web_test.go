@@ -18,6 +18,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -124,6 +125,12 @@ func (c client) wait(ok func(kind websocket.MessageType, b []byte) bool) {
 		kind, b, err := c.c.Read(ctx)
 		if err != nil {
 			c.Fatal(err)
+		}
+		if kind == websocket.MessageBinary && b[0] == msgText {
+			if b, err = io.ReadAll(flate.NewReader(bytes.NewReader(b[1:]))); err != nil {
+				c.Fatal(err)
+			}
+			kind = websocket.MessageText
 		}
 		if ok(kind, b) {
 			return
@@ -293,15 +300,183 @@ func TestServer(t *testing.T) {
 	}
 }
 
+// coverMap is a map as the browser keeps it, and coverMaps has them with their number and pass.
+type coverMap struct {
+	west, north, step float64
+	width, height     int
+	rows              int
+	data              []int
+	copied            int // places from the base
+}
+type coverMaps map[[2]uint32]*coverMap
+
+// read decodes the rows of a message.
+func (l coverMaps) read(t *testing.T, m []byte) *coverMap {
+	t.Helper()
+	le := binary.LittleEndian
+	f := func(i int) float64 { return math.Float64frombits(le.Uint64(m[6+8*i:])) }
+	u := func(i int) int { return int(le.Uint16(m[62+2*i:])) }
+	k := [2]uint32{le.Uint32(m[1:]), uint32(m[5])}
+	o := l[k]
+	if o == nil {
+		o = &coverMap{west: f(0), north: f(1), step: f(2), width: u(0), height: u(1), data: make([]int, 2*u(0)*u(1))}
+		l[k] = o
+	}
+	first, n := u(2), u(3)
+	if o.rows != first {
+		t.Fatal("the rows are not in sequence")
+	}
+	o.rows += n
+	columns, lines := make([]int, o.width), make([]int, n) // of the base; -1 = not there
+	var base *coverMap
+	place := func(v float64, most int) int {
+		if i := int(math.Round(v)); base != nil && math.Abs(v-float64(i)) < 1e-3 && i >= 0 && i < most {
+			return i
+		}
+		return -1
+	}
+	if id := le.Uint32(m[70:]); id != 0 {
+		if base = l[[2]uint32{id, uint32(m[74])}]; base == nil {
+			t.Fatal("the browser does not have the base", id)
+		}
+		for x := range columns {
+			columns[x] = place((o.west-base.west+float64(x)*o.step)/base.step, base.width)
+		}
+		for y := range lines {
+			lines[y] = place((base.north-o.north+float64(first+y)*o.step)/base.step, base.rows)
+		}
+	}
+	z, err := io.ReadAll(flate.NewReader(bytes.NewReader(m[75:])))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(z)%4 != 0 {
+		t.Fatal("not a complete number of values:", len(z))
+	}
+	places := len(z) / 4
+	for k := range 2 {
+		high := z[2*k*places:][:2*places]
+		at := 0
+		for y, j := range lines {
+			last := 0
+			for x, i := range columns {
+				if base != nil && i >= 0 && j >= 0 {
+					last = base.data[2*(j*base.width+i)+k]
+					o.copied += k
+				} else if at == places {
+					t.Fatal("not enough values")
+				} else {
+					d := int(high[at])<<8 | int(high[places+at])
+					last += d>>1 ^ -(d & 1)
+					at++
+				}
+				o.data[2*((first+y)*o.width+x)+k] = last
+			}
+		}
+		if at != places {
+			t.Fatal("too many values:", places-at)
+		}
+	}
+	return o
+}
+
 // angleOf is the opposite of angleCode.
-func angleOf(v byte) float64 {
-	x := (float64(v) - 128) / 127
+func angleOf(v int) float64 {
+	x := float64(v-angleZero) / angleMost
 	return 90 * x * math.Abs(x)
+}
+
+func TestRadius(t *testing.T) {
+	_, address := start(t)
+	c := connect(t, address)
+	b := testTile.Bounds()
+	q := coverQuery{Site: position{b.MinE + 3000, b.MinN + 6000}, Height: 200, ClientHeight: 10, Radius: mostRadius, GHz: .145, Quick: true}
+	var r coverResult
+	if e := c.call("cover", q, &r); e != "" || r.Step != 8*mostRadius/coverPoints || !r.Rough {
+		t.Error("a mast on a high mountain:", e, r)
+	}
+	// The smallest places are possible with each radius, because the part on the screen is small.
+	for _, radius := range []float64{100, 1500, 20e3, 50e3, 100e3, mostRadius} {
+		d := detailQuery{coverQuery: q, Step: 1, Window: [4]float64{b.MinE + 2950, b.MinN + 6000, b.MinE + 3050, b.MinN + 6060}}
+		d.Radius = radius
+		if e := c.call("detail", d, &r); e != "" || r.Step < 1 || r.Step >= 2 {
+			t.Error("a detail map in a radius of", radius, e, r)
+		}
+	}
+	q.Radius++
+	if e := c.call("cover", q, &r); !strings.Contains(e, "250 km") {
+		t.Error("a radius that is too large:", e)
+	}
+}
+
+func TestHomes(t *testing.T) {
+	_, address := start(t)
+	c := connect(t, address)
+	b := testTile.Bounds()
+	circle := func(r float64) map[string]any {
+		return map[string]any{"site": position{b.MinE + 6000, b.MinN + 6000}, "radius": r}
+	}
+	ask := func(circles ...map[string]any) (r homesResult, sum int) {
+		t.Helper()
+		for range 200 { // the overviews are not ready at once
+			if e := c.call("homes", map[string]any{"circles": circles}, &r); e != "" {
+				t.Fatal(e)
+			}
+			if r.Missing == 0 {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		z, err := io.ReadAll(flate.NewReader(bytes.NewReader(r.Cells)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for len(z) > 0 {
+			_, k := binary.Uvarint(z)
+			n, m := binary.Uvarint(z[k:])
+			z, sum = z[k+m:], sum+int(n)
+		}
+		return
+	}
+	one, sum := ask(circle(5000))
+	if one.Missing != 0 || one.Cell != 32 {
+		t.Error(one.Missing, one.Cell)
+	}
+	if _, two := ask(circle(5000), circle(5000)); two != sum {
+		t.Error("the same building counts two times:", two, sum)
+	}
+	if _, near := ask(circle(1000)); near > sum {
+		t.Error("a small circle has more buildings:", near, sum)
+	}
+	if wide, all := ask(circle(100000)); wide.Cell != 512 || all < sum {
+		t.Error("a large circle:", wide.Cell, all)
+	}
+	t.Log(sum, "buildings")
+	if e := c.call("homes", map[string]any{}, &one); !strings.Contains(e, "1 to 100") {
+		t.Error(e)
+	}
+}
+
+func TestCut(t *testing.T) {
+	var c cut
+	old, _ := json.Marshal(bytes.Repeat([]byte{15}, 360))
+	if err := json.Unmarshal(old, &c); err != nil || c[0] != 3 || len(c) != 360 {
+		t.Error("a cut of an old version:", c, err)
+	}
+	c[7] = 12.34
+	b, _ := json.Marshal(c)
+	var o cut
+	if err := json.Unmarshal(b, &o); err != nil || math.Abs(o[7]-12.34) > 1e-9 || math.Abs(o[8]-3) > 1e-9 {
+		t.Error(o[7], o[8], err)
+	}
+	if err := json.Unmarshal([]byte(`"AAAA"`), &o); err == nil {
+		t.Error("a cut with 3 values")
+	}
 }
 
 func TestAngleCode(t *testing.T) {
 	for el := -90.; el <= 90; el += .1 {
-		if v := angleOf(angleCode(el)); math.Abs(v-el) > math.Max(.01, .075*math.Sqrt(math.Abs(el))) {
+		if v := angleOf(angleCode(el)); math.Abs(v-el) > math.Max(.001, .019*math.Sqrt(math.Abs(el))) {
 			t.Errorf("%.1f degrees are %.2f", el, v)
 		}
 	}
@@ -331,8 +506,9 @@ func TestSector(t *testing.T) {
 	// the browser gets three maps, and the last one has all rows
 	le := binary.LittleEndian
 	rows, passes, width := 0, map[byte]bool{}, 0
-	var loss, angle []byte
-	var step, west, north, noise float64
+	var loss, angle []int
+	var step, west, north, noise, free, gas, unit float64
+	maps := coverMaps{}
 	c.wait(func(kind websocket.MessageType, m []byte) bool {
 		if kind == websocket.MessageText {
 			var x answer
@@ -345,27 +521,21 @@ func TestSector(t *testing.T) {
 		if m[0] != msgCover || le.Uint32(m[1:]) != 9 {
 			t.Fatalf("% x", m[:8])
 		}
+		o := maps.read(t, m)
 		if passes[m[5]] = true; m[5] != 2 {
 			return false
 		}
 		f := func(i int) float64 { return math.Float64frombits(le.Uint64(m[6+8*i:])) }
-		west, north, step, noise = f(0), f(1), f(2), f(3)
-		width = int(le.Uint16(m[38:]))
-		n := int(le.Uint16(m[44:]))
-		if int(le.Uint16(m[42:])) != rows {
+		west, north, step, noise, free, gas, unit = f(0), f(1), f(2), f(3), f(4), f(5), f(6)
+		width = int(le.Uint16(m[62:]))
+		n := int(le.Uint16(m[68:]))
+		if int(le.Uint16(m[66:])) != rows {
 			t.Error("the rows are not in sequence")
 		}
 		rows += n
-		z, err := io.ReadAll(flate.NewReader(bytes.NewReader(m[46:])))
-		if err != nil || len(z) != 2*n*width {
-			t.Fatal(len(z), err)
+		for z := o.data[2*width*(rows-n) : 2*width*rows]; len(z) > 0; z = z[2:] {
+			loss, angle = append(loss, z[0]), append(angle, z[1])
 		}
-		for i := range z {
-			if i%width > 0 {
-				z[i] += z[i-1]
-			}
-		}
-		loss, angle = append(loss, z[:n*width]...), append(angle, z[n*width:]...)
 		return false
 	})
 	if len(passes) != 3 || rows != width || step != 10 {
@@ -415,7 +585,7 @@ func TestSector(t *testing.T) {
 		}
 		fromFile := float64(math.Float32frombits(le.Uint32(grid[4*k:]))) - threshold - (power - clientPower)
 		az := math.Atan2(x[0]-q.Site[0], x[1]-q.Site[1])*180/math.Pi - turned.Azimuth
-		fromMap := clientPower - 2*cable + clientGain + mounted.Gain(az, angleOf(angle[k])) - (lossStart + (float64(loss[k])-1)*lossStep) - threshold
+		fromMap := clientPower - 2*cable + clientGain + mounted.Gain(az, angleOf(angle[k])) - (free + 20*math.Log10(r.Distance) + gas*r.Distance + excessStart + float64(loss[k]-1)*unit) - threshold
 		most = math.Max(most, math.Max(math.Abs(fromFile-r.Margin), math.Abs(fromMap-r.Margin)))
 		t.Logf("%.2f km: link %.2f dB, export %.2f dB, map %.2f dB", r.Distance, r.Margin, fromFile, fromMap)
 	}
@@ -472,6 +642,7 @@ func TestDetail(t *testing.T) {
 	b := testTile.Bounds()
 	q := coverQuery{Site: position{b.MinE + 3000, b.MinN + 6000}, Height: 40, ClientHeight: 10, Radius: 5000, GHz: 5.8}
 	id := 100
+	maps := coverMaps{}
 	detail := func(west float64) (width, height, places int, r coverResult) {
 		t.Helper()
 		id++
@@ -495,8 +666,9 @@ func TestDetail(t *testing.T) {
 					t.Error("pass", m[5])
 				}
 				le := binary.LittleEndian
-				width, height = int(le.Uint16(m[38:])), int(le.Uint16(m[40:]))
-				places += width * int(le.Uint16(m[44:]))
+				width, height = int(le.Uint16(m[62:])), int(le.Uint16(m[64:]))
+				places += width * int(le.Uint16(m[68:]))
+				maps.read(t, m)
 			}
 			return false
 		})
@@ -508,6 +680,17 @@ func TestDetail(t *testing.T) {
 	}
 	if _, _, n, _ = detail(b.MinE + 4100); n != w*h {
 		t.Error("the second map is not complete:", n)
+	}
+
+	// The browser had 201 of the 241 columns. The map must be the same as for a browser that has nothing.
+	if m := maps[[2]uint32{uint32(id), passDetail}]; m.copied != 201*h {
+		t.Error("copied places:", m.copied)
+	}
+	moved := maps[[2]uint32{uint32(id), passDetail}].data
+	c, maps = connect(t, address), coverMaps{}
+	detail(b.MinE + 4100)
+	if m := maps[[2]uint32{uint32(id), passDetail}]; m.copied != 0 || !slices.Equal(m.data, moved) {
+		t.Error("the map with copied places is different", m.copied)
 	}
 
 	// the export of this part has the same places, and its power agrees with the link

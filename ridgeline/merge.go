@@ -192,7 +192,6 @@ type mergedRaster []*tile
 
 func (m mergedRaster) Rows(ctx context.Context, y0, y1 int, terrain, obstacle []int32) error {
 	var b Block
-	var s [gridN * gridN]int32
 	const w = tileBlocks
 	for k := y0 / BlockSize * w; k < (y1+BlockSize-1)/BlockSize*w; k++ {
 		if k%w == 0 && ctx.Err() != nil {
@@ -200,7 +199,7 @@ func (m mergedRaster) Rows(ctx context.Context, y0, y1 int, terrain, obstacle []
 		}
 		if m[k] == nil {
 			b.ground, b.mode = [gridN * gridN]int32{}, 0
-		} else if err := m[k].decode(k, &b, nil, &s); err != nil {
+		} else if err := m[k].decode(k, &b, nil); err != nil {
 			return err
 		}
 		top := k / w * BlockSize

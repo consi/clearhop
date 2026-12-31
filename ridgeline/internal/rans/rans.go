@@ -9,6 +9,8 @@ import (
 	"errors"
 	"math"
 	"math/bits"
+	"slices"
+	"sync"
 )
 
 const (
@@ -141,11 +143,17 @@ func Append(dst []byte, toks []Token, a, b *EncodeTables) []byte {
 	if len(toks) == 0 {
 		return dst
 	}
-	var raw []byte
+	m := memory.Get().(*scratch)
+	defer memory.Put(m)
+	raw := m.raw[:0]
 	var acc uint64
 	var na uint
 	for _, v := range toks {
-		_, nb, ex := split(Zigzag(v.Value))
+		u := Zigzag(v.Value)
+		if u < 16 { // most values have no raw bits
+			continue
+		}
+		_, nb, ex := split(u)
 		acc |= uint64(ex) << na
 		for na += nb; na >= 8; na -= 8 {
 			raw = append(raw, byte(acc))
@@ -155,8 +163,12 @@ func Append(dst []byte, toks []Token, a, b *EncodeTables) []byte {
 	if na > 0 {
 		raw = append(raw, byte(acc))
 	}
+	// Each token gives no more than one word. The words come from the last one to the first one.
+	if len(m.words) < 2*len(toks) {
+		m.words = make([]byte, 2*len(toks))
+	}
+	words, at := m.words, len(m.words)
 	state := uint32(low)
-	var words []uint16
 	for i := len(toks) - 1; i >= 0; i-- {
 		s, _, _ := split(Zigzag(toks[i].Value))
 		t, c := a, toks[i].Ctx
@@ -165,23 +177,31 @@ func Append(dst []byte, toks []Token, a, b *EncodeTables) []byte {
 		}
 		f := uint32(t.freq[c][s])
 		if uint64(state) >= uint64(f)<<(32-probBits) {
-			words = append(words, uint16(state))
+			at -= 2
+			binary.LittleEndian.PutUint16(words[at:], uint16(state))
 			state >>= 16
 		}
 		state = (state/f)<<probBits + state%f + uint32(t.start[c][s])
 	}
-	dst = binary.LittleEndian.AppendUint32(dst, state)
-	for i := len(words) - 1; i >= 0; i-- {
-		dst = binary.LittleEndian.AppendUint16(dst, words[i])
-	}
+	dst = slices.Grow(dst, 4+len(words)-at+len(raw))
+	dst = append(binary.LittleEndian.AppendUint32(dst, state), words[at:]...)
 	for i := len(raw) - 1; i >= 0; i-- {
 		dst = append(dst, raw[i])
 	}
+	m.raw = raw
 	return dst
 }
 
-// DecodeTables has one entry for each state slot: frequency<<20 | (slot-start)<<8 | symbol.
-type DecodeTables [Contexts][]uint32
+// scratch is the memory of Append.
+type scratch struct{ raw, words []byte }
+
+var memory = sync.Pool{New: func() any { return new(scratch) }}
+
+// DecodeTables has one entry for each state slot: frequency<<20 | (slot-start)<<8 | symbol. A context that is not in use is nil.
+type DecodeTables [Contexts]struct {
+	zero uint32 // frequency of the symbol 0, which has the first slots
+	slot *[slots]uint32
+}
 
 // ReadTables reads one table set and returns the bytes that follow it.
 func ReadTables(b []byte) (*DecodeTables, []byte, error) {
@@ -208,19 +228,21 @@ func ReadTables(b []byte) (*DecodeTables, []byte, error) {
 		if len(d) != slots {
 			return nil, nil, ErrTable
 		}
-		t[c] = d
+		t[c].slot = (*[slots]uint32)(d)
+		if d[0]&255 == 0 {
+			t[c].zero = d[0] >> 20
+		}
 	}
 	return t, b, nil
 }
 
 // Reader decodes one stream. Damaged input can cause a run-time panic. The caller must recover from it.
 type Reader struct {
-	d      []byte
-	state  uint32
-	ip, rp int
-	acc    uint64
-	na     uint
-	t      *DecodeTables
+	d     []byte
+	state uint32
+	ip    int
+	raw   int // raw bits in use, from the end of d
+	t     *DecodeTables
 
 	// Record, when set, gets each decoded token. First is added to the context of the tokens.
 	Record *[]Token
@@ -231,7 +253,7 @@ type Reader struct {
 func (r *Reader) Reset(d []byte, t *DecodeTables) {
 	*r = Reader{d: d, t: t, Record: r.Record, First: r.First}
 	if len(d) >= 4 {
-		r.state, r.ip, r.rp = binary.LittleEndian.Uint32(d), 4, len(d)-1
+		r.state, r.ip = binary.LittleEndian.Uint32(d), 4
 	}
 }
 
@@ -241,29 +263,31 @@ func (r *Reader) Use(t *DecodeTables, first uint8) { r.t, r.First = t, first }
 // Complete reports whether the decoder used the stream exactly. A correct stream always ends in the start state of the encoder
 // with no bytes left. Thus this finds nearly all damage, without a checksum for each stream.
 func (r *Reader) Complete() bool {
-	return len(r.d) == 0 || r.state == low && r.ip == r.rp+1
+	return len(r.d) == 0 || r.state == low && r.ip == len(r.d)-(r.raw+7)/8
 }
 
+// long returns the value of a symbol that has raw bits.
 func (r *Reader) long(sym uint32) uint32 {
-	z := uint(sym-16)/2 + 4
-	nb := z - 1
-	for r.na < nb {
-		r.acc |= uint64(r.d[r.rp]) << r.na
-		r.rp--
-		r.na += 8
+	nb := uint(sym-16)/2 + 3
+	var w uint64
+	if i := len(r.d) - 8 - r.raw>>3; i >= 0 {
+		w = binary.BigEndian.Uint64(r.d[i:])
+	} else { // a short stream
+		for k := range (r.raw&7 + int(nb) + 7) / 8 {
+			w |= uint64(r.d[i+7-k]) << (8 * k)
+		}
 	}
-	ex := uint32(r.acc) & (1<<nb - 1)
-	r.acc >>= nb
-	r.na -= nb
-	return 1<<z | (sym&1)<<(z-1) | ex
+	ex := uint32(w>>(r.raw&7)) & (1<<nb - 1)
+	r.raw += int(nb)
+	return (2|sym&1)<<nb | ex
 }
 
 // Next returns the next value. The context c must be the context that the encoder used.
 func (r *Reader) Next(c int) int32 {
-	e := r.t[c&(Contexts-1)][r.state&(slots-1)]
+	e := r.t[c&(Contexts-1)].slot[r.state&(slots-1)]
 	r.state = (e>>20)*(r.state>>probBits) + (e>>8)&(slots-1)
 	if r.state < low {
-		r.state = r.state<<16 | uint32(r.d[r.ip]) | uint32(r.d[r.ip+1])<<8
+		r.state = r.state<<16 | uint32(binary.LittleEndian.Uint16(r.d[r.ip:]))
 		r.ip += 2
 	}
 	u := e & 255
@@ -277,18 +301,85 @@ func (r *Reader) Next(c int) int32 {
 	return v
 }
 
+// Zeros decodes values with the same context as long as they are 0, but not more than n, and returns their number. It leaves the
+// next value in the stream. Most values are 0, so this is the fastest way through quiet places.
+func (r *Reader) Zeros(c, n int) int {
+	if r.Record != nil {
+		return 0
+	}
+	f, state := r.t[c&(Contexts-1)].zero, r.state
+	k := 0
+	for ; k < n && state&(slots-1) < f; k++ {
+		state = f*(state>>probBits) + state&(slots-1)
+		if state < low {
+			state = state<<16 | uint32(binary.LittleEndian.Uint16(r.d[r.ip:]))
+			r.ip += 2
+		}
+	}
+	r.state = state
+	return k
+}
+
+// Row decodes len(v) values. The context of value i is first + ctx[i*step]. It is faster than Next, because the state stays in
+// the registers.
+func (r *Reader) Row(first int, ctx []uint8, step int, v []int32) {
+	if r.Record != nil {
+		for i := range v {
+			v[i] = r.Next(first + int(ctx[i*step]))
+		}
+		return
+	}
+	d, t, state, ip := r.d, r.t, r.state, r.ip
+	for i := range v {
+		q := &t[(first+int(ctx[i*step]))&(Contexts-1)]
+		slot, u := state&(slots-1), uint32(0)
+		if slot < q.zero { // the processor guesses this, so it does not wait for the table
+			state = q.zero*(state>>probBits) + slot
+		} else {
+			e := q.slot[slot]
+			state = (e>>20)*(state>>probBits) + (e>>8)&(slots-1)
+			u = e & 255
+		}
+		if state < low {
+			state = state<<16 | uint32(binary.LittleEndian.Uint16(d[ip:]))
+			ip += 2
+		}
+		if u >= 16 {
+			u = r.long(u)
+		}
+		v[i] = Unzigzag(u)
+	}
+	r.state, r.ip = state, ip
+}
+
+// Bits has the size of each symbol in bits for a table set, or below 0 if a table does not have the symbol.
+type Bits [Contexts][Symbols]float64
+
+// Bits returns the sizes for Cost.
+func (t *EncodeTables) Bits() *Bits {
+	o := &Bits{}
+	for k := range o {
+		for s, f := range t.freq[k] {
+			if o[k][s] = -1; f > 0 {
+				o[k][s] = probBits - math.Log2(float64(f))
+			}
+		}
+	}
+	return o
+}
+
 // Cost returns the approximate size in bits if table k encodes the given counts, without the raw bits, and false if the table
 // does not have all symbols.
-func (t *EncodeTables) Cost(k int, n *[Symbols]uint64) (bits float64, ok bool) {
+func (t *Bits) Cost(k int, n *[Symbols]uint64) (bits float64, ok bool) {
 	for s, x := range n {
 		if x == 0 {
 			continue
 		}
-		f := t.freq[k][s]
-		if f == 0 {
+		f := t[k][s]
+		if f < 0 {
 			return 0, false
 		}
-		bits += float64(x) * (probBits - math.Log2(float64(f)))
+		bits += float64(x) * f
 	}
 	return bits, true
 }
@@ -306,7 +397,10 @@ func ParseEncodeTables(b []byte) (*EncodeTables, []byte, error) {
 	}
 	t := &EncodeTables{}
 	for c := range d {
-		for i, e := range d[c] {
+		if d[c].slot == nil {
+			continue
+		}
+		for i, e := range d[c].slot {
 			if e>>8&(slots-1) == 0 {
 				t.freq[c][e&255], t.start[c][e&255] = uint16(e>>20), uint16(i)
 			}

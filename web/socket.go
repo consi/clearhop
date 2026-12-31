@@ -1,6 +1,8 @@
 package web
 
 import (
+	"bytes"
+	"compress/flate"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -24,6 +26,7 @@ const (
 	msgTiles   = 1
 	msgBorders = 2
 	msgCover   = 3
+	msgText    = 4 // a long answer
 
 	flagPartial = 1 // of a tile: ask again after the next state
 	flagFailed  = 2
@@ -33,6 +36,7 @@ const (
 	maxQueue   = 4096      // items
 	frameBytes = 48 << 10  // tiles go together in frames of approximately this size
 	readLimit  = 256 << 10 // bytes of one message from a browser
+	longText   = 8 << 10   // an answer with more bytes goes with compression
 )
 
 // item is a request for some planes of one tile.
@@ -56,24 +60,35 @@ type session struct {
 	tiles chan record
 	other chan message
 	files chan struct{} // exports of this browser at the same time
+	maps  sync.Mutex    // for the sending of coverage maps, see sendRows
 	// q.mu protects these, too.
 	stop    map[string]context.CancelFunc // ends the work of a method, or of an export with this number
 	details lossCache                     // the last detail maps
+	held    []uint32                      // the numbers of the last detail maps that the browser has
 }
 
-// record is an encoded tile. The writer compares the version of the data with the last version that the browser knows.
+// record is a tile that is ready to go. The writer copies it into a frame, and this is its only copy.
 type record struct {
-	version string
-	b       []byte
+	item
+	version string // of the data
+	flags   byte
+	tile    *view.Tile
 }
 
-// mark returns the bytes for the browser. The state goes before tiles that wait, and the browser stores tiles for the version in
-// the last state. So a tile of another version must not look complete.
-func (r record) mark(known string) []byte {
-	if r.version != known && r.b[itemSize] == 0 {
-		r.b[itemSize] = flagPartial
+// appendTo writes the record. The state goes before tiles that wait, and the browser stores tiles for the version in the last
+// state, which is known. So a tile of another version must not look complete.
+func (r *record) appendTo(b []byte, known string) []byte {
+	if r.version != known && r.flags == 0 {
+		r.flags = flagPartial
 	}
-	return r.b
+	le := binary.LittleEndian
+	b = append(le.AppendUint16(le.AppendUint16(append(b, r.planes, r.key.Level), r.key.X), r.key.Y), r.flags)
+	for p, d := range r.tile.Plane {
+		if r.planes>>p&1 == 1 {
+			b = append(binary.AppendUvarint(b, uint64(len(d))), d...)
+		}
+	}
+	return b
 }
 
 type message struct {
@@ -280,15 +295,8 @@ func (q *session) work(ctx context.Context) error {
 		} else if t.Partial {
 			flags = flagPartial
 		}
-		b := append([]byte{i.planes, i.key.Level}, binary.LittleEndian.AppendUint32(nil, uint32(i.key.X)|uint32(i.key.Y)<<16)...)
-		b = append(b, flags)
-		for p, d := range t.Plane {
-			if i.planes>>p&1 == 1 {
-				b = append(binary.AppendUvarint(b, uint64(len(d))), d...)
-			}
-		}
 		select {
-		case q.tiles <- record{version, b}:
+		case q.tiles <- record{i, version, flags, t}:
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -304,7 +312,8 @@ func (q *session) write(ctx context.Context) error {
 		defer done()
 		return q.c.Write(c, m.kind, m.b)
 	}
-	known := "" // the version in the last state
+	known := ""      // the version in the last state
+	var frame []byte // the last frame; Write does not keep it, so the next one uses its memory
 	other := func(m message) error {
 		if m.version != "" {
 			known = m.version
@@ -321,16 +330,16 @@ func (q *session) write(ctx context.Context) error {
 			case m := <-q.other:
 				err = other(m)
 			case r := <-q.tiles:
-				b := append([]byte{msgTiles}, r.mark(known)...)
-				for more := true; more && len(b) < frameBytes; {
+				frame = r.appendTo(append(frame[:0], msgTiles), known)
+				for more := true; more && len(frame) < frameBytes; {
 					select {
 					case x := <-q.tiles:
-						b = append(b, x.mark(known)...)
+						frame = x.appendTo(frame, known)
 					default:
 						more = false
 					}
 				}
-				err = put(message{kind: websocket.MessageBinary, b: b})
+				err = put(message{kind: websocket.MessageBinary, b: frame})
 			case <-ping.C:
 				c, done := context.WithTimeout(ctx, 20*time.Second)
 				err = q.c.Ping(c)
@@ -363,6 +372,16 @@ func (q *session) reply(ctx context.Context, a answer) {
 	if err != nil { // a number that is not finite
 		q.s.report("call %d: %v", a.ID, err)
 		b, _ = json.Marshal(answer{ID: a.ID, Error: "the calculation has no result"})
+	}
+	if len(b) > longText { // the lists of antennas and climate values, which a browser needs only one time
+		z := bytes.NewBuffer([]byte{msgText})
+		w := packers.Get().(*flate.Writer)
+		w.Reset(z)
+		w.Write(b)
+		w.Close()
+		packers.Put(w)
+		q.send(ctx, websocket.MessageBinary, z.Bytes())
+		return
 	}
 	q.send(ctx, websocket.MessageText, b)
 }
@@ -456,6 +475,8 @@ func (q *session) calculate(ctx context.Context, r request) (any, error) {
 		return q.s.climate()
 	case "link":
 		return call(ctx, r.Params, q.s.link)
+	case "homes":
+		return call(ctx, r.Params, q.s.homes)
 	}
 	return nil, fmt.Errorf("unknown method %q", r.Method)
 }

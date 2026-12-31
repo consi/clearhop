@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/consi/clearhop/ridgeline"
+	"github.com/consi/clearhop/ridgeline/view"
 )
 
 func TestReports(t *testing.T) {
@@ -56,8 +57,8 @@ func TestOldTiles(t *testing.T) {
 		version     string
 		flags, want byte
 	}{{"new", 0, 0}, {"old", 0, flagPartial}, {"old", flagFailed, flagFailed}} {
-		r := record{x.version, []byte{1, 3, 0, 0, 0, 0, x.flags}}
-		if b := r.mark("new"); b[itemSize] != x.want {
+		r := record{item{1, view.Key{Level: 3}}, x.version, x.flags, &view.Tile{}}
+		if b := r.appendTo(nil, "new"); b[itemSize] != x.want {
 			t.Errorf("%+v: % x", x, b)
 		}
 	}

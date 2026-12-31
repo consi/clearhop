@@ -3,6 +3,7 @@ package propagation
 import (
 	"encoding/json"
 	"math"
+	"math/rand/v2"
 	"os"
 	"testing"
 )
@@ -125,4 +126,49 @@ func FuzzDiffraction(f *testing.F) {
 			}
 		}
 	})
+}
+
+// The fast search for the edge gives the same loss as the formulas of P.526 at each point.
+func TestBullington(t *testing.T) {
+	r := rand.New(rand.NewPCG(1, 2))
+	blocked, free, partly := 0, 0, 0
+	for range 5000 {
+		n := 3 + r.IntN(300)
+		p := Path{D: make([]float64, n), H: make([]float64, n), GHz: math.Pow(10, -1.5+3*r.Float64()), Radius: 8500}
+		step, rough := math.Pow(10, -3+2*r.Float64()), math.Pow(10, 3*r.Float64())
+		for i := range n {
+			p.D[i], p.H[i] = float64(i)*step, 200+rough*r.Float64()
+		}
+		p.TX, p.RX = p.H[0]+200*r.Float64(), p.H[n-1]+200*r.Float64()
+		for _, flat := range []bool{false, true} {
+			d, lam := p.D[n-1], SpeedOfLight/p.GHz
+			st, sr, nu := math.Inf(-1), math.Inf(-1), math.Inf(-1)
+			for i := 1; i < n-1; i++ {
+				x := p.D[i]
+				h := 500 / p.Radius * x * (d - x)
+				if !flat {
+					h += p.H[i]
+				}
+				st, sr = max(st, (h-p.TX)/x), max(sr, (h-p.RX)/(d-x))
+				nu = max(nu, (h-(p.TX*(d-x)+p.RX*x)/d)*math.Sqrt(.002*d/(lam*x*(d-x))))
+			}
+			if st >= (p.RX-p.TX)/d {
+				b := (p.RX - p.TX + sr*d) / (st + sr)
+				nu = (p.TX + st*b - (p.TX*(d-b)+p.RX*b)/d) * math.Sqrt(.002*d/(lam*b*(d-b)))
+				blocked++
+			} else if nu <= -.78 {
+				free++
+			} else {
+				partly++
+			}
+			l := KnifeEdge(nu)
+			want := l + (1-math.Exp(-l/6))*(10+.02*d)
+			if got := bullington(&p, p.TX, p.RX, flat); math.Abs(got-want) > 1e-9 {
+				t.Fatalf("%d points, %g GHz, flat %v: %g dB, want %g", n, p.GHz, flat, got, want)
+			}
+		}
+	}
+	if min(blocked, free, partly) < 100 {
+		t.Errorf("only %d blocked, %d free and %d other paths", blocked, free, partly)
+	}
 }
