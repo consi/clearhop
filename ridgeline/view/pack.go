@@ -19,7 +19,7 @@ import (
 const (
 	packLevel = overviewLevel - 1
 	packSide  = ridgeline.TileSize / (Size << packLevel)
-	packMagic = "LPPK\x02" // the last byte changes with the limits of the errors, too
+	packMagic = "LPPK\x03" // the last byte changes with the limits of the errors, too
 	packHead  = len(packMagic) + 8 + packSide*packSide*Planes*4 + 4
 )
 

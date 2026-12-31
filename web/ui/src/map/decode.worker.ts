@@ -1,7 +1,8 @@
 // This worker decodes tiles and prepares the values for the graphics processor.
 import modelData from '../../../../ridgeline/view/models.bin?inline';
 import { APRON, decodeClasses, decodeSmooth, loadModels, readLength, SIZE } from './codec.ts';
-import { COVER, OBJECTS, QUALITY, TERRAIN, type Decoded } from './types.ts';
+import { BUILDING, type Cells } from './shapes.ts';
+import { COVER, OBJECTS, QUALITY, SHAPE_LEVEL, TERRAIN, type Decoded } from './types.ts';
 
 loadModels(Uint8Array.from(atob(modelData.slice(modelData.indexOf(',') + 1)), (c) => c.charCodeAt(0)));
 
@@ -31,11 +32,12 @@ function slopes(v: Int32Array, n: number, cell: number, base: number, extra: (x:
 }
 
 const ONE = half(1);
+let shaper: MessagePort | undefined; // to shape.worker.ts
 
 function decode(b: Uint8Array): Decoded {
   const level = b[1], cell = 2 ** level;
   const o: Decoded = { planes: b[0], level, x: b[2] | (b[3] << 8), y: b[4] | (b[5] << 8), partial: b[6] === 1, failed: b[6] === 2, base: 0, low: 0, high: 0, objectSize: 0, coverSize: 0, qualitySize: 0 };
-  let at = 7;
+  let at = 7, heights: Int32Array | undefined;
   for (let p = 0; p < 4; p++) {
     const plane = 1 << p;
     if (!(o.planes & plane)) continue;
@@ -71,6 +73,7 @@ function decode(b: Uint8Array): Decoded {
       for (let i = 0; i < v.length; i++) if (v[i] < 100) v[i] = 0; // the noise of the coding
       o.objects = slopes(v, size, 2 ** l, 0, () => 0);
       o.objectSize = size - 2;
+      heights = v;
     } else if (plane === COVER) {
       o.cover = null;
       if (!n) continue;
@@ -83,11 +86,23 @@ function decode(b: Uint8Array): Decoded {
       o.quality = decodeClasses(d, 0, o.qualitySize);
     }
   }
+  if (level <= SHAPE_LEVEL && o.objects !== undefined && o.cover !== undefined) {
+    const cells: Cells = { level, x: o.x, y: o.y };
+    if (heights && o.cover) { // the height of each cell and its land cover, without the margins
+      const n = o.objectSize - 2, v = (cells.data = new Uint16Array(n * n)), c = o.cover, w = n + 2 * APRON, each = (o.coverSize - 2) / n;
+      for (let y = 0, i = 0; y < n; y++) {
+        const row = (Math.floor(y * each) + 1) * o.coverSize + 1;
+        for (let x = 0, j = (y + APRON) * w + APRON; x < n; x++, i++, j++) v[i] = (Math.min(32767, heights[j]) << 1) | (c[row + Math.floor(x * each)] === BUILDING ? 1 : 0);
+      }
+    }
+    shaper?.postMessage(cells, cells.data ? [cells.data.buffer] : []);
+  }
   return o;
 }
 
-self.onmessage = (e: MessageEvent<MessagePort>) => {
-  e.data.onmessage = (m: MessageEvent<Uint8Array>) => {
+self.onmessage = (e: MessageEvent<[MessagePort, MessagePort]>) => {
+  shaper = e.data[1];
+  e.data[0].onmessage = (m: MessageEvent<Uint8Array>) => {
     let o: Decoded;
     try {
       o = decode(m.data);

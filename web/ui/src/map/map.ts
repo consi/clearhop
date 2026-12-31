@@ -1,6 +1,9 @@
 import { Camera } from './camera.ts';
 import DecodeWorker from './decode.worker.ts?worker';
 import NetWorker from './net.worker.ts?worker';
+import ShapeWorker from './shape.worker.ts?worker';
+import type { ToShaper } from './shape.worker.ts';
+import type { Shapes } from './shapes.ts';
 import type { ClimateView } from './climate.ts';
 import type { SectorView } from './coverage.ts';
 import type { Paint } from './palette.ts';
@@ -42,6 +45,7 @@ export class MapView {
   private tiles: Tiles;
   private overlay: Overlay;
   private net = new NetWorker();
+  private shaper = new ShapeWorker();
   private ratio = 1;
   private dirty = false;
   private last = 0;
@@ -56,21 +60,27 @@ export class MapView {
 
   constructor(private box: HTMLElement, private canvas: HTMLCanvasElement, private top: HTMLCanvasElement, private theme: Theme, private layers: Layers, private strength: number, private on: MapEvents) {
     this.renderer = new Renderer(canvas, () => {
-      this.tiles.clear(false);
+      this.clear(false);
       this.redraw();
     });
-    this.tiles = new Tiles(this.renderer, (type, items) => this.post({ type, items }));
+    this.tiles = new Tiles(this.renderer, (type, items) => this.post({ type, items }), (keys) => this.shaper.postMessage({ type: 'view', keys } satisfies ToShaper));
     this.overlay = new Overlay(top, (items) => this.online ? this.post({ type: 'want', items }) : this.overlay.forget());
-    const ports: MessagePort[] = [];
+    const ports: MessagePort[] = [], cells: MessagePort[] = [];
     for (let i = Math.min(4, Math.max(1, (navigator.hardwareConcurrency || 4) - 2)); i > 0; i--) {
-      const w = new DecodeWorker(), c = new MessageChannel();
-      w.postMessage(c.port1, [c.port1]);
+      const w = new DecodeWorker(), c = new MessageChannel(), s = new MessageChannel();
+      w.postMessage([c.port1, s.port1], [c.port1, s.port1]);
+      cells.push(s.port2);
       w.onmessage = (e: MessageEvent<Decoded>) => {
         this.tiles.receive(e.data);
         this.redraw();
       };
       ports.push(c.port2);
     }
+    this.shaper.postMessage({ type: 'ports', ports: cells } satisfies ToShaper, cells);
+    this.shaper.onmessage = (e: MessageEvent<Shapes>) => {
+      this.tiles.shape(e.data);
+      this.redraw();
+    };
     this.net.onmessage = (e: MessageEvent<FromNet>) => this.receive(e.data);
     this.post({ type: 'start', url: `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`, ports }, ports);
     fetch('/places.json').then((r) => r.json()).then((p: Place[]) => {
@@ -88,6 +98,11 @@ export class MapView {
 
   get places() {
     return this.overlay.places;
+  }
+
+  private clear(textures = true) {
+    this.tiles.clear(textures);
+    this.shaper.postMessage({ type: 'clear' } satisfies ToShaper);
   }
 
   private post(m: ToNet, move: Transferable[] = []) {
@@ -132,7 +147,7 @@ export class MapView {
         const v = JSON.parse(m.text);
         if (v.event === 'state') {
           const s = v as ServerState;
-          if (this.version && s.version !== this.version) this.tiles.clear();
+          if (this.version && s.version !== this.version) this.clear();
           else if (s.ready !== this.ready) this.tiles.refresh();
           this.version = s.version;
           this.ready = s.ready;

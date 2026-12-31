@@ -14,7 +14,8 @@ type Isotropic float64
 // Gain implements Antenna.
 func (a Isotropic) Gain(_, _ float64) float64 { return float64(a) }
 
-// Sector is a sector antenna with a parabolic main lobe in both planes, as in 3GPP TR 36.814.
+// Sector is a sector antenna with a parabolic main lobe in both planes, as in 3GPP TR 36.814. A Pattern of it adds
+// both cuts, as for antenna files, so it has less gain at the back and far below.
 type Sector struct {
 	Peak    float64 // dBi
 	AzWidth float64 // 3 dB width in degrees; 360 = the same gain in all directions

@@ -30,7 +30,8 @@ func (m Model) String() string {
 type Trees uint8
 
 const (
-	// RealTrees uses the smaller loss of two ways: over the trees as obstacles, or through them with the loss of P.833.
+	// RealTrees uses the smallest loss of three ways: over the trees as obstacles, through them with the loss of P.833, or through
+	// the wood at a site and over all others.
 	RealTrees Trees = iota
 	// SolidTrees are obstacles, as the ground and the buildings.
 	SolidTrees
@@ -61,6 +62,7 @@ type engine struct {
 	gas           float64
 	bands         []bands // of each sample, if they come from sketches
 	soft          []bool  // for each sample: the object is a tree that the wave can go through
+	near          []bool  // for each sample: it is in a wood that contains a site
 	d, floor, top []float64
 	index         []int32 // sample of each point of the thin profile
 	zones         []propagation.Zone
@@ -74,7 +76,10 @@ func newEngine(c *ridgeline.Cursor, r Radio) *engine {
 const siteRange = 10
 
 // bands has the land cover and the tree density of a sample.
-type bands struct{ class, density float32 }
+type bands struct {
+	class, density float32
+	bare           float32 // height without the trees, m
+}
 
 // ground returns the land cover and the tree density of sample i. A value below 0 is unknown.
 func (e *engine) ground(i int, p ridgeline.Point) (class ridgeline.Class, known bool, density float64, err error) {
@@ -95,13 +100,39 @@ func (e *engine) ground(i int, p ridgeline.Point) (class ridgeline.Class, known 
 	return ridgeline.Class(v), true, density, err
 }
 
-// scan finds the trees near the ray between two heights above sea level. It returns the length of the ray in the crowns, and
-// tells if a site is in the trees. Trees count in proportion to the part of the first Fresnel zone that is lower than their
-// tops, so there is no step when the ray comes near the crowns.
-func (e *engine) scan(p []ridgeline.Sample, tx, rx float64) (trees float64, inside bool, err error) {
+// foliage has the trees near the ray of a path.
+type foliage struct {
+	length   float64 // of the ray in the crowns, m
+	loss     float64 // on the way through all trees, dB
+	siteLoss float64 // only through the woods that contain a site, dB
+	site     bool    // a site is in a wood
+}
+
+// woodGap is the distance in m without trees that separates two woods.
+const woodGap = 20
+
+// scan finds the trees near the ray between two heights above sea level. Trees count in proportion to the part of the first
+// Fresnel zone that is lower than their tops, so there is no step when the ray comes near the crowns. The limit of P.833 is only
+// for the wood that contains a site: some trees at the mast do not make another wood on the path cheap.
+func (e *engine) scan(p []ridgeline.Sample, tx, rx float64) (o foliage, err error) {
 	n := len(p) - 1
 	d := p[n].Dist
 	e.soft = append(e.soft[:0], make([]bool, n+1)...)
+	e.near = append(e.near[:0], make([]bool, n+1)...)
+	first, last, end := 0, 0, math.Inf(-1) // samples of the wood, and where it ends
+	length, site := 0., false
+	flush := func() {
+		l := propagation.Woodland(e.r.GHz, length, e.r.Pol, site)
+		o.length += length
+		o.loss += l
+		if site {
+			o.siteLoss += l
+			o.site = true
+			for i := first; i <= last; i++ {
+				e.near[i] = true
+			}
+		}
+	}
 	for i := 1; i < n; i++ {
 		s := &p[i]
 		if !(s.Object > 0) {
@@ -109,31 +140,37 @@ func (e *engine) scan(p []ridgeline.Sample, tx, rx float64) (trees float64, insi
 		}
 		ray := tx + (rx-tx)*s.Dist/d - s.Dist*(d-s.Dist)/(2*e.r.Radius*1000)
 		f := ridgeline.FirstFresnel(s.Dist, d, e.r.GHz)
-		if s.Surface < ray-f {
-			continue // too low to have an effect
+		width := p[i+1].Dist - p[i-1].Dist
+		gap, atSite := max(woodGap, 1.5*width), min(s.Dist, d-s.Dist) <= max(siteRange, width/2)
+		low := s.Surface < ray-f
+		if low && !atSite && s.Dist-end > gap {
+			continue // too low to have an effect. Other low trees only connect the parts of a wood
 		}
 		class, known, cover, err := e.ground(i, s.Point)
 		if err != nil {
-			return 0, false, err
+			return o, err
 		}
-		if !known {
+		if !known || !class.Trees() {
 			continue // without land cover, all objects are solid
 		}
-		switch class {
-		case ridgeline.ClassUnknown, ridgeline.ClassBuilding, ridgeline.ClassUrban:
+		if s.Dist-end > gap {
+			flush()
+			first, length, site = i, 0, false
+		}
+		last, end = i, s.Dist
+		site = site || atSite
+		e.soft[i] = true
+		if low {
 			continue
 		}
-		e.soft[i] = true
 		part := 1.
 		if f > 0 {
 			part = min(1, (s.Surface-ray+f)/(2*f))
 		}
-		trees += part * cover * (p[i+1].Dist - p[i-1].Dist) / 2
-		if s.Surface > ray && min(s.Dist, d-s.Dist) <= siteRange {
-			inside = true
-		}
+		length += part * cover * width / 2
 	}
-	return trees, inside, nil
+	flush()
+	return o, nil
 }
 
 // thin reduces a profile to at most 1000 intervals. Each point keeps the highest surface of its interval. With the value through,
@@ -152,7 +189,9 @@ func (e *engine) thin(p []ridgeline.Sample, through bool) {
 			s := &p[j]
 			h := s.Surface
 			if through && e.soft[j] {
-				h = s.Terrain
+				if h = s.Terrain; len(e.bands) > 0 {
+					h = float64(e.bands[j].bare)
+				}
 			}
 			if s.HasData() && h > top {
 				best, top = j, h
@@ -174,14 +213,14 @@ func (e *engine) loss(ctx context.Context, p []ridgeline.Sample, tx, rx, gainTX,
 	a, b := p[0].Terrain+tx, p[n].Terrain+rx
 	km := p[n].Dist / 1000
 	o := Loss{FreeSpace: propagation.FreeSpace(km, e.r.GHz)}
-	trees, inside, err := e.scan(p, a, b)
+	trees, err := e.scan(p, a, b)
 	if err != nil {
 		return o, err
 	}
 	if e.r.Trees != RealTrees {
-		trees = 0
+		trees = foliage{}
 	}
-	o.Trees = trees
+	o.Trees = trees.length
 	excess := func(through bool) (float64, error) {
 		if err := ctx.Err(); err != nil {
 			return 0, err
@@ -197,15 +236,27 @@ func (e *engine) loss(ctx context.Context, p []ridgeline.Sample, tx, rx, gainTX,
 	if err != nil {
 		return o, err
 	}
-	if trees > 0 {
-		w := propagation.Woodland(e.r.GHz, trees, e.r.Pol, inside)
-		if w < over { // if not, the way over the trees is the best way
-			under, err := excess(true)
-			if err != nil {
-				return o, err
+	// The other ways: through all trees, or through the wood at a site and over the others.
+	through := func(loss float64) error {
+		if loss >= over+o.Foliage {
+			return nil // this way cannot be better
+		}
+		under, err := excess(true)
+		if err == nil && under+loss < over+o.Foliage {
+			over, o.Foliage = under, loss
+		}
+		return err
+	}
+	if trees.length > 0 {
+		if err := through(trees.loss); err != nil {
+			return o, err
+		}
+		if trees.site && trees.siteLoss < trees.loss {
+			for i, near := range e.near {
+				e.soft[i] = e.soft[i] && near
 			}
-			if under+w < over {
-				over, o.Foliage = under, w
+			if err := through(trees.siteLoss); err != nil {
+				return o, err
 			}
 		}
 	}

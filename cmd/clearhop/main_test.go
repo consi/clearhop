@@ -83,7 +83,12 @@ func TestExchange(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := filepath.Join(files, "x.rlef")
+	unlock, err := gugik.Lock(from) // an old program changes the data
+	if err != nil {
+		t.Fatal(err)
+	}
 	do("municipality:140401", false, "doctor", "export", f, "--data", from, "--json")
+	unlock()
 	do("climate.lpb", false, "doctor", "inspect", f)
 	do("exists", true, "doctor", "export", f, "--data", from)
 	srv := httptest.NewServer(http.FileServer(http.Dir(files)))
@@ -96,7 +101,15 @@ func TestExchange(t *testing.T) {
 		t.Error("a look at the file changed the data directory:", l)
 	}
 	do("--yes", true, "doctor", "import", url, "county:1404", "--data", to, "--no-climate")
+	share, e1 := gugik.Share(to)
+	unlock, e2 := gugik.LockFetch(to) // a fetch is in work
+	if err := errors.Join(e1, e2); err != nil {
+		t.Fatal(err)
+	}
+	do("another fetch", true, "doctor", "remove", "county:1404", "--data", to, "--yes")
 	do("1 tile", false, "doctor", "import", url, "county:1404", "--data", to, "--no-climate", "--yes")
+	unlock()
+	share()
 	do("0 tiles", false, "doctor", "import", url, "county:1404", "--data", to, "--no-climate", "--yes")
 	do("1 tile", false, "doctor", "import", f, "--data", to, "--no-climate", "--yes")
 	do("complete", false, "doctor", "--data", to)

@@ -92,6 +92,19 @@ func (c *Cursor) loadSketch(r *tile, k int) (*sketch, error) {
 	} else {
 		b = c.st.cache.peek(r, k)
 	}
+	s, err := c.sketchOfBlock(b)
+	if err != nil {
+		return nil, err
+	}
+	if c.st.sketch != nil {
+		c.st.sketch.put(r, k, s)
+	}
+	return s, nil
+}
+
+// sketchOfBlock makes the sketch of a decoded block.
+func (c *Cursor) sketchOfBlock(b *Block) (*sketch, error) {
+	r, k := b.r, b.k
 	s := &sketch{base: b.Terrain(BlockSize/2, BlockSize/2)}
 	class, err := c.bandBlock(r, k, LandCover)
 	hasClass := err == nil
@@ -126,9 +139,6 @@ func (c *Cursor) loadSketch(r *tile, k int) (*sketch, error) {
 			d = float64(v) / densityLevels
 		}
 		s.density[i] = uint8(math.Round(d * 254))
-	}
-	if c.st.sketch != nil {
-		c.st.sketch.put(r, k, s)
 	}
 	return s, nil
 }

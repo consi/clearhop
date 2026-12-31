@@ -28,6 +28,16 @@ type Area struct {
 	//	1.5 to 6 km       3.1    2.0    1.7
 	//	7 to 25 km        3.0    3.0    3.0
 	Samples int
+	// Relief gives the relief of a tile, and false if it is not ready. If it is set, paths of 2 km or more use it for all places
+	// that are far from the sites. In flat land, paths of more than 8 km are still 1 to 2 dB too good. A path of 50 km goes through 800 blocks, so this is 20 to 40 times faster. RMS error against
+	// heights with a distance of 1 m, in dB, 4 to 42 km around a mountain at 145 MHz and 5.8 GHz:
+	//
+	//	800 samples  1.6 to 3.4  2.9 to 5.2
+	//	Relief       2.2 to 3.7  3.4 to 5.1
+	//	Rough        4.4 to 5.7  5.5 to 9.8
+	Relief func(ridgeline.TileID) (*ridgeline.Relief, bool)
+	// Rough uses the relief also at the receivers. It is 4 times faster again, and good for a first look.
+	Rough bool
 	// Window limits the calculation to a part of the circle. The places do not move.
 	Window *ridgeline.Bounds
 	// Known gives values that the caller has from a coarser map of the same area, or false. The place is a number of steps to
@@ -159,6 +169,10 @@ type worker struct {
 	tx  Site
 	a   Area
 	buf []ridgeline.Sample
+
+	relief   *ridgeline.Relief // of the tile reliefOf
+	reliefOf ridgeline.TileID
+	ready    bool
 }
 
 // span has the first and the last place on each axis, in steps from the centre.
@@ -207,8 +221,17 @@ func (w *worker) received(ctx context.Context, p ridgeline.Point) (power, elevat
 	if d < 1 {
 		return math.NaN(), 0, nil
 	}
-	if end, err := w.c.At(p); err != nil || !end.HasData() { // before the long work
-		return math.NaN(), 0, err
+	rough := w.a.Rough && w.isLong(d)
+	if rough { // before the long work
+		s, _, ready := w.rough(p)
+		if rough = ready; ready && !s.HasData() {
+			return math.NaN(), 0, nil
+		}
+	}
+	if !rough {
+		if end, err := w.c.At(p); err != nil || !end.HasData() {
+			return math.NaN(), 0, err
+		}
 	}
 	if err := w.profile(ctx, p, d); err != nil {
 		return 0, 0, err
@@ -235,6 +258,12 @@ func (w *worker) received(ctx context.Context, p ridgeline.Point) (power, elevat
 func (w *worker) profile(ctx context.Context, p ridgeline.Point, d float64) (err error) {
 	step := max(1, d/float64(cmp.Or(w.a.Samples, 800)))
 	w.bands = w.bands[:0]
+	if w.isLong(d) {
+		if ok, err := w.long(ctx, p, d); ok || err != nil {
+			return err
+		}
+		w.bands = w.bands[:0]
+	}
 	if step < ridgeline.SketchStep {
 		w.buf, err = w.c.AppendProfile(ctx, w.buf[:0], w.tx.Point, p, step)
 		return err
@@ -258,7 +287,139 @@ func (w *worker) profile(ctx context.Context, p ridgeline.Point, d float64) (err
 			return err
 		}
 		s.Dist = at
-		w.buf, w.bands = append(w.buf, s.Sample), append(w.bands, bands{float32(s.Class), float32(s.Density)})
+		w.buf, w.bands = append(w.buf, s.Sample), append(w.bands, bands{float32(s.Class), float32(s.Density), float32(s.Terrain)})
 	}
 	return nil
+}
+
+// Near the sites, a long path reads the sketches of the blocks, because there a small error of a height is a large error of an
+// angle. These are the distances in m. All paths have the same sector, so its blocks are always in the cache.
+const (
+	nearSector   = 1000
+	nearReceiver = 150
+	reliefPath   = 2000 // shorter paths do not use the relief
+	// Up to this length, a path in a map that is not rough also reads the sketches at each place where an object can come near the
+	// ray. In flat land this is almost everywhere, and each house and tree is important. From a mountain it is a small part.
+	longPath = 8000
+	slack    = 15 // m that an object can be higher than the top in the relief, because that is a mean
+	treeNear = 2  // in a rough map, a receiver in the woods has a tree at this distance. The value comes from a comparison
+)
+
+// isLong tells if a path uses the relief.
+func (w *worker) isLong(d float64) bool {
+	return w.a.Relief != nil && d >= reliefPath
+}
+
+// long reads the heights of a long path from the relief, and near the sites from the sketches. It gives false if the relief of a
+// tile is not ready.
+func (w *worker) long(ctx context.Context, p ridgeline.Point, d float64) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	w.buf = w.buf[:0]
+	a := w.tx.Point
+	add := func(at float64, s ridgeline.Sample, b bands) {
+		s.Dist = at
+		w.buf, w.bands = append(w.buf, s), append(w.bands, b)
+	}
+	near := func(from, to float64) error {
+		for at := from; at < to; at += ridgeline.SketchStep {
+			s, err := w.c.Sketch(a.Lerp(p, at/d))
+			if err != nil {
+				return err
+			}
+			add(at, s.Sample, bands{float32(s.Class), float32(s.Density), float32(s.Terrain)})
+		}
+		return nil
+	}
+	s, err := w.c.At(a)
+	if err != nil {
+		return false, err
+	}
+	add(0, s, bands{class: -1, density: -1, bare: float32(s.Terrain)})
+	if err := near(ridgeline.SketchStep, nearSector); err != nil {
+		return false, err
+	}
+	end, close := d-nearReceiver, func(float64, *ridgeline.Sample) bool { return false }
+	if w.a.Rough {
+		end = d
+	} else if d < longPath {
+		q, err := w.c.At(p)
+		if err != nil {
+			return false, err
+		}
+		tx, rx := s.Terrain+w.tx.Height, q.Terrain+w.a.Receiver.Height
+		close = func(at float64, s *ridgeline.Sample) bool {
+			ray := tx + (rx-tx)*at/d - at*(d-at)/(2*w.r.Radius*1000)
+			return !(s.Surface+slack < ray-ridgeline.FirstFresnel(at, d, w.r.GHz))
+		}
+	}
+	for at := float64(nearSector); at < end; at += ridgeline.ReliefStep {
+		s, b, ready := w.rough(a.Lerp(p, at/d))
+		if !ready {
+			return false, nil
+		}
+		// The part of the path up to the next sample goes through up to three cells.
+		read := close(at, &s)
+		for k := 1.; k <= 2 && !read && !w.a.Rough && d < longPath; k++ {
+			to := min(d, at+k*ridgeline.ReliefStep/2)
+			o, _, ready := w.rough(a.Lerp(p, to/d))
+			if !ready {
+				return false, nil
+			}
+			read = close(to, &o)
+		}
+		if read {
+			if err := near(at, min(end, at+ridgeline.ReliefStep)); err != nil {
+				return false, err
+			}
+			continue
+		}
+		add(at, s, b)
+	}
+	if w.a.Rough {
+		s, b, ready := w.rough(p)
+		if b.density >= .5 {
+			add(d-treeNear, s, b)
+		}
+		add(d, s, b)
+		return ready, nil
+	}
+	if err := near(end, d); err != nil {
+		return false, err
+	}
+	if s, err = w.c.At(p); err != nil {
+		return false, err
+	}
+	add(d, s, bands{class: -1, density: -1, bare: float32(s.Terrain)})
+	return true, nil
+}
+
+// rough returns the cell of the relief at p. A place without data gives a sample without data.
+func (w *worker) rough(p ridgeline.Point) (s ridgeline.Sample, b bands, ready bool) {
+	const n = ridgeline.ReliefSize
+	s = ridgeline.Sample{Point: p, Sigma: math.Inf(1)}
+	e, north := int(math.Floor(p.E+.5)), int(math.Floor(p.N+.5))
+	id := ridgeline.TileID{E: e >> 14, N: north >> 14}
+	if id != w.reliefOf || !w.ready {
+		w.relief, w.ready = w.a.Relief(id)
+		w.reliefOf = id
+	}
+	r := w.relief
+	if r == nil {
+		return s, b, w.ready
+	}
+	i := (n-1-(north&(ridgeline.TileSize-1))/ridgeline.ReliefStep)*n + (e&(ridgeline.TileSize-1))/ridgeline.ReliefStep
+	if r.Terrain[i] == ridgeline.NoRelief {
+		return s, b, true
+	}
+	const top = ridgeline.ReliefTopUnit / 100.
+	s.Kind, s.Terrain = ridgeline.LidarEVRF, float64(r.Terrain[i])*(ridgeline.ReliefUnit/100.)
+	s.Surface = s.Terrain + float64(r.Crown[i])*top
+	b = bands{class: float32(ridgeline.ClassOpen), bare: float32(s.Terrain + float64(r.Solid[i])*top)}
+	if t := r.Trees[i]; t > 0 {
+		s.Object = float64(r.Crown[i]) * top
+		b.class, b.density = float32(ridgeline.ClassForest), float32(t)/100
+	}
+	return s, b, true
 }

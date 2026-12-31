@@ -52,11 +52,6 @@ func (a *app) exportData() *cobra.Command {
 				return err
 			}
 			info.Areas = sel
-			unlock, err := gugik.Lock(a.data) // the tiles must not change during the export
-			if err != nil {
-				return err
-			}
-			defer unlock()
 			st, err := a.store()
 			if err != nil {
 				return err
@@ -295,7 +290,7 @@ func (a *app) showExport(x *ridgeline.ExportFile, in []ridgeline.ExportArea, tit
 }
 
 func (a *app) runImport(ctx context.Context, name string, src *source, x *ridgeline.ExportFile, sel []ridgeline.ExportArea, parallel int, noClimate bool) error {
-	unlock, err := gugik.Lock(a.data)
+	unlock, err := gugik.Share(a.data)
 	if err != nil {
 		return err
 	}

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -47,6 +48,14 @@ type Engine struct {
 	packed  map[ridgeline.TileID]bool // the pack exists, or it is not possible to make it
 	wake    chan struct{}
 	watch   map[chan struct{}]bool
+	reliefs []*relief // the last one in use at the end
+}
+
+// relief is the relief of a tile that is in memory, or that a reader loads now.
+type relief struct {
+	id   ridgeline.TileID
+	once sync.Once
+	r    *ridgeline.Relief
 }
 type entry struct {
 	key  Key
@@ -63,6 +72,9 @@ type fullOverview struct {
 }
 
 const keepFull = 24 // approximately 2 MB each
+
+// mostReliefs is the number of reliefs in memory, 1.3 MB each. A circle with a radius of 50 km needs up to 50 of them.
+const mostReliefs = 60
 
 // New returns an engine for a store. Run must run at the same time to make the overviews.
 func New(st *ridgeline.Store, o Options) (*Engine, error) {
@@ -87,6 +99,7 @@ func (e *Engine) Refresh() (bool, error) {
 		return false, err
 	}
 	tiles, h := map[ridgeline.TileID]stamp{}, fnv.New64a()
+	fmt.Fprintln(h, overviewMagic, packMagic) // the browsers must not keep tiles from overviews of another format
 	for _, id := range ids {
 		i, err := os.Stat(id.Path(e.st.Dir()))
 		if err != nil {
@@ -118,7 +131,7 @@ func (e *Engine) Refresh() (bool, error) {
 	}
 	e.version, e.tiles, e.ready = v, tiles, ready
 	e.epoch++
-	e.full, e.urgent, e.bytes = nil, nil, 0
+	e.full, e.urgent, e.reliefs, e.bytes = nil, nil, nil, 0
 	e.packed = map[ridgeline.TileID]bool{}
 	e.cache, e.order, e.flights = map[Key]*list.Element{}, list.New(), map[Key]*flight{}
 	e.st.Refresh()
@@ -230,8 +243,20 @@ func (e *Engine) Run(ctx context.Context) error {
 		return err
 	}
 	defer st.Close()
+	last := -1
 	for {
+		// The store remembers files, and also that a file does not exist. So it must forget them after each change of the data.
+		e.mu.Lock()
+		now := e.epoch
+		e.mu.Unlock()
+		if now != last {
+			st.Refresh()
+			last = now
+		}
 		id, s, epoch, ok := e.next()
+		if ok && epoch != last {
+			continue
+		}
 		if !ok {
 			if more, err := e.nextPack(ctx, st); err != nil {
 				return err
@@ -267,26 +292,51 @@ func (e *Engine) Run(ctx context.Context) error {
 				e.ready[id] = &small
 			}
 			e.notify()
-		} else {
-			st.Refresh()
 		}
 		e.mu.Unlock()
 	}
 }
 
 func (e *Engine) prepare(ctx context.Context, st *ridgeline.Store, id ridgeline.TileID, s stamp) (*layer, error) {
-	if l, err := loadOverview(e.o.Dir, id, s); err == nil {
+	if l, err := loadOverview(e.o.Dir, id, s); err == nil && examine(st, id, l) == nil {
 		return l, nil
 	}
-	l, err := buildOverview(ctx, st, id)
+	build := func() (l *layer, err error) {
+		if l, err = buildOverview(ctx, st, id); err == nil {
+			err = examine(st, id, l)
+		}
+		return
+	}
+	l, err := build()
+	if err != nil && ctx.Err() == nil { // possibly the file is new and the store still has the old one
+		st.Refresh()
+		l, err = build()
+	}
 	if err != nil {
 		return nil, err
+	}
+	if i, err := os.Stat(id.Path(st.Dir())); err != nil || (stamp{i.Size(), i.ModTime().UnixNano()}) != s {
+		return l, nil // a newer file came during the work, so do not keep this overview for it
 	}
 	b := l.bytes(s)
 	if err := ridgeline.WriteFileAtomic(overviewPath(e.o.Dir, id), b); err != nil {
 		e.o.Report("cannot keep an overview, so the next start is slower: %v", err)
 	}
 	return parseLayer(b, s) // the same values as after a new start of the program
+}
+
+// examine compares an overview with its tile. An overview without data for a tile with data would be a hole in the map that stays.
+func examine(st *ridgeline.Store, id ridgeline.TileID, l *layer) error {
+	cur := st.Cursor()
+	defer cur.Close()
+	_, data, err := cur.Extent(id)
+	if err != nil {
+		return err
+	}
+	if data && !slices.ContainsFunc(l.terrain, func(h int16) bool { return h != noData }) {
+		return errors.New("the tile has data, but its overview is empty")
+	}
+	return nil
 }
 
 // next selects the next overview to make.
@@ -335,8 +385,6 @@ func (e *Engine) nextPack(ctx context.Context, st *ridgeline.Store) (more bool, 
 	defer e.mu.Unlock()
 	if e.epoch == epoch {
 		e.packed[id] = true
-	} else {
-		st.Refresh()
 	}
 	return true, nil
 }
@@ -416,6 +464,41 @@ func (e *Engine) level(id ridgeline.TileID, level int) (l *layer, wait bool) {
 		}
 	}
 	return o[level-overviewLevel], false
+}
+
+// Relief returns the relief of a store tile. It gives false if the overview is not ready, and nothing if the tile does not exist.
+func (e *Engine) Relief(id ridgeline.TileID) (r *ridgeline.Relief, ready bool) {
+	e.mu.Lock()
+	s, exists := e.tiles[id]
+	if !exists {
+		e.mu.Unlock()
+		return nil, true
+	}
+	if o, done := e.ready[id]; !done || o == nil {
+		if !done {
+			e.urgent = append(e.urgent, id)
+		}
+		e.mu.Unlock()
+		return nil, false
+	}
+	i := slices.IndexFunc(e.reliefs, func(x *relief) bool { return x.id == id })
+	var x *relief
+	if i >= 0 {
+		x = e.reliefs[i]
+		e.reliefs = append(slices.Delete(e.reliefs, i, i+1), x)
+	} else {
+		x = &relief{id: id}
+		if e.reliefs = append(e.reliefs, x); len(e.reliefs) > mostReliefs {
+			e.reliefs = slices.Delete(e.reliefs, 0, 1)
+		}
+	}
+	e.mu.Unlock()
+	x.once.Do(func() {
+		if r, err := loadRelief(e.o.Dir, id, s); err == nil { // without it, the calculation reads the blocks
+			x.r = r
+		}
+	})
+	return x.r, x.r != nil
 }
 
 // Tile returns a tile. Requests for the same tile at the same time do the work only one time.

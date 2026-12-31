@@ -293,6 +293,20 @@ func TestServer(t *testing.T) {
 	}
 }
 
+// angleOf is the opposite of angleCode.
+func angleOf(v byte) float64 {
+	x := (float64(v) - 128) / 127
+	return 90 * x * math.Abs(x)
+}
+
+func TestAngleCode(t *testing.T) {
+	for el := -90.; el <= 90; el += .1 {
+		if v := angleOf(angleCode(el)); math.Abs(v-el) > math.Max(.01, .075*math.Sqrt(math.Abs(el))) {
+			t.Errorf("%.1f degrees are %.2f", el, v)
+		}
+	}
+}
+
 func TestSector(t *testing.T) {
 	_, address := start(t)
 	c := connect(t, address)
@@ -382,7 +396,7 @@ func TestSector(t *testing.T) {
 		}
 		return "", o
 	}
-	cover := map[string]any{"cover": map[string]any{"clientHeight": q.ClientHeight, "sectors": []sectorSite{{Name: "North", Site: q.Site, Height: q.Height, Radius: q.Radius, GHz: q.GHz, Threshold: threshold, Sector: turned, Gain: gain, Power: power, Loss: cable}}, "clientGain": clientGain, "clientPower": clientPower, "clientLoss": cable,
+	cover := map[string]any{"cover": map[string]any{"clientHeight": q.ClientHeight, "sectors": []sectorSite{{Name: "North", Site: q.Site, Height: q.Height, Radius: q.Radius, GHz: q.GHz, MHz: mhz, SNR: snr, Sector: turned, Gain: gain, Power: power, Loss: cable}}, "clientGain": clientGain, "clientPower": clientPower, "clientLoss": cable,
 		"clients": []clientSite{{Name: "Client <1>", At: position{b.MinE + 3500, b.MinN + 6500}, Height: 12, Gain: 23, Power: 18}}}}
 	code, tif := post("tif", cover)
 	if code != "" || string(tif[:4]) != "II*\x00" {
@@ -401,7 +415,7 @@ func TestSector(t *testing.T) {
 		}
 		fromFile := float64(math.Float32frombits(le.Uint32(grid[4*k:]))) - threshold - (power - clientPower)
 		az := math.Atan2(x[0]-q.Site[0], x[1]-q.Site[1])*180/math.Pi - turned.Azimuth
-		fromMap := clientPower - 2*cable + clientGain + mounted.Gain(az, (float64(angle[k])-128)*angleStep) - (lossStart + (float64(loss[k])-1)*lossStep) - threshold
+		fromMap := clientPower - 2*cable + clientGain + mounted.Gain(az, angleOf(angle[k])) - (lossStart + (float64(loss[k])-1)*lossStep) - threshold
 		most = math.Max(most, math.Max(math.Abs(fromFile-r.Margin), math.Abs(fromMap-r.Margin)))
 		t.Logf("%.2f km: link %.2f dB, export %.2f dB, map %.2f dB", r.Distance, r.Margin, fromFile, fromMap)
 	}
@@ -499,12 +513,12 @@ func TestDetail(t *testing.T) {
 	// the export of this part has the same places, and its power agrees with the link
 	var e exportResult
 	problem := c.call("export", map[string]any{"format": "tif", "cover": map[string]any{"clientHeight": q.ClientHeight,
-		"sectors": []sectorSite{{Site: q.Site, Height: q.Height, Radius: q.Radius, GHz: q.GHz, Sector: sector{antenna: typicalAntennas()[0]}}}, "window": [4]float64{b.MinE + 4100, b.MinN + 6000, b.MinE + 4700, b.MinN + 6400}, "step": 2.5}}, &e)
+		"sectors": []sectorSite{{Site: q.Site, Height: q.Height, Radius: q.Radius, GHz: q.GHz, MHz: 20, SNR: 20, Sector: sector{antenna: typicalAntennas()[0]}}}, "window": [4]float64{b.MinE + 4100, b.MinN + 6000, b.MinE + 4700, b.MinN + 6400}, "step": 2.5}}, &e)
 	if problem != "" || e.Size < 4*w*h || e.Size > 4*w*h+1000 {
 		t.Error(problem, e.Size, 4*w*h)
 	}
 
-	wide := []sectorSite{{Site: q.Site, Height: 20, Radius: 5000, GHz: 6, Sector: sector{antenna: typicalAntennas()[0]}}}
+	wide := []sectorSite{{Site: q.Site, Height: 20, Radius: 5000, GHz: 6, MHz: 20, SNR: 20, Sector: sector{antenna: typicalAntennas()[0]}}}
 	if e := c.call("export", map[string]any{"format": "csv", "cover": map[string]any{"clientHeight": 5, "step": 1, "sectors": wide}}, &e); !strings.Contains(e, "smallest resolution for this area is 4.5 m") {
 		t.Error(e)
 	}
@@ -613,9 +627,9 @@ func TestPlan(t *testing.T) {
 	a := typicalAntennas()[1]
 	mast, other := position{b.MinE + 3000, b.MinN + 6000}, position{b.MinE + 4207.3, b.MinN + 6411.9} // not a number of steps apart
 	list := []sectorSite{
-		{"North", mast, 30, 1500, 5.8, "v", -75, sector{Azimuth: 0, Tilt: 2, antenna: a}, 17, 23, 1, 0},
-		{"South, \"low\"", mast, 30, 1500, 5.8, "v", -80, sector{Azimuth: 180, Tilt: 2, antenna: a}, 17, 20, 1, 0},
-		{"Other", other, 25, 1200, 2.4, "h", -78, sector{Azimuth: 270, Tilt: 2, antenna: a}, 15, 23, 1, 0},
+		{Name: "North", Site: mast, Height: 30, Radius: 1500, GHz: 5.8, Polarization: "v", MHz: 20, SNR: 20, Sector: sector{Azimuth: 0, Tilt: 2, antenna: a}, Gain: 17, Power: 23, Loss: 1},
+		{Name: "South, \"low\"", Site: mast, Height: 30, Radius: 1500, GHz: 5.8, Polarization: "v", MHz: 20, SNR: 15, Sector: sector{Azimuth: 180, Tilt: 2, antenna: a}, Gain: 17, Power: 20, Loss: 1},
+		{Name: "Other", Site: other, Height: 25, Radius: 1200, GHz: 2.4, Polarization: "h", MHz: 10, SNR: 20, Sector: sector{Azimuth: 270, Tilt: 2, antenna: a}, Gain: 15, Power: 23, Loss: 1},
 	}
 	const clientPower, clientGain = 20., 18.
 	cover := map[string]any{"clientHeight": 8, "step": 25, "sectors": list, "clientGain": clientGain, "clientPower": clientPower}
@@ -645,11 +659,11 @@ func TestPlan(t *testing.T) {
 				continue
 			}
 			var v linkResult
-			q := linkQuery{A: station{s.Site, s.Height, s.Gain, s.Power, s.Loss}, B: station{at, 8, clientGain, clientPower, 0}, GHz: s.GHz, Polarization: s.Polarization, MHz: 1, SNR: 0, Sector: &s.Sector}
+			q := linkQuery{A: station{s.Site, s.Height, s.Gain, s.Power, s.Loss}, B: station{at, 8, clientGain, clientPower, 0}, GHz: s.GHz, Polarization: s.Polarization, MHz: s.MHz, SNR: s.SNR, Sector: &s.Sector}
 			if p := c.call("link", q, &v); p != "" {
 				t.Fatal(p)
 			}
-			m := math.Min(v.Received-s.Threshold, v.Up-s.Threshold)
+			m := v.Margin
 			margins[s.Name] = m
 			if m > best {
 				best, second = m, best
@@ -709,7 +723,7 @@ func TestViews(t *testing.T) {
 	c.put(k, grid(10, 0))
 	c.put(k, grid(2.5, 100))
 	has := func(step float64, east int) bool {
-		f := c.known(k, step, fineSamples)
+		f := c.known(k, link.Area{Step: step, Samples: fineSamples})
 		if f == nil {
 			return false
 		}
@@ -719,7 +733,7 @@ func TestViews(t *testing.T) {
 	if !has(10, 5) || !has(2.5, 105) || has(10, 50) {
 		t.Error("the values of the two parts are not there")
 	}
-	if c.known(k, 10, usualSamples) != nil || c.known(lossKey{version: "b"}, 10, fineSamples) != nil {
+	if c.known(k, link.Area{Step: 10, Samples: usualSamples}) != nil || c.known(k, link.Area{Step: 10, Samples: fineSamples, Rough: true}) != nil || c.known(lossKey{version: "b"}, link.Area{Step: 10, Samples: fineSamples}) != nil {
 		t.Error("values of another calculation")
 	}
 	c.put(k, grid(2.5, 200)) // over the limit
@@ -734,7 +748,7 @@ func TestPaint(t *testing.T) {
 	c := connect(t, address)
 	b := testTile.Bounds()
 	a := typicalAntennas()[1]
-	cover := map[string]any{"clientHeight": 8, "step": 20, "clientGain": 18, "clientPower": 20, "sectors": []sectorSite{{Site: position{b.MinE + 3000, b.MinN + 6000}, Height: 30, Radius: 1500, GHz: 5.8, Threshold: -75, SNR: 20, Sector: sector{antenna: a}, Gain: 17, Power: 23}}}
+	cover := map[string]any{"clientHeight": 8, "step": 20, "clientGain": 18, "clientPower": 20, "sectors": []sectorSite{{Site: position{b.MinE + 3000, b.MinN + 6000}, Height: 30, Radius: 1500, GHz: 5.8, MHz: 20, SNR: 20, Sector: sector{antenna: a}, Gain: 17, Power: 23}}}
 	get := func(format string) []byte {
 		t.Helper()
 		var e exportResult

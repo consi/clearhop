@@ -31,8 +31,8 @@ export interface SectorView {
 /** offset changes a margin to the value of a scale. The signal and its ratio to the noise are at the client. */
 const offset = (s: SectorView, mode: Paint['mode']) => (mode === 'signal' ? s.extra + s.threshold : mode === 'snr' ? s.extra + s.snr : 0);
 
-/** Probe has the values of the best sector at one place. */
-export interface Probe { id: string; margin: number; signal: number; snr: number }
+/** Probe has the values of the best sector at one place. With deep, the real values are these or lower. */
+export interface Probe { id: string; margin: number; signal: number; snr: number; deep: boolean }
 
 interface Layer { west: number; north: number; step: number; width: number; height: number; data: Uint8Array; texture?: WebGLTexture; dirty: [number, number]; rows: number }
 
@@ -43,7 +43,11 @@ function put(l: Layer, p: Patch) {
   l.dirty = [Math.min(l.dirty[0], p.first), Math.max(l.dirty[1], p.first + p.rows)];
 }
 
-const LOSS_START = 50, LOSS_STEP = 0.6, ANGLE_STEP = 0.25, CUT_STEP = 0.2;
+const LOSS_START = 50, LOSS_STEP = 0.6, CUT_STEP = 0.2;
+/** From this value, the loss is too large for all radios. A mix of places has it only if all places have the value 255. */
+const DEEP = 254.5;
+/** elevation returns the degrees above the horizontal for a value in a map. See angleCode in web/cover.go. */
+export const elevation = (v: number) => ((v - 128) * Math.abs(v - 128) * 90) / (127 * 127);
 
 const vertex = `#version 300 es
 uniform vec4 u_place;
@@ -67,7 +71,7 @@ uniform vec3 u_mount;  // azimuth, tilt, skew in radians
 uniform float u_budget, u_low, u_steps, u_edge, u_radius, u_pixel;
 uniform bool u_sure; // the first map is complete, so a place without a value in it has no data
 
-// at returns the loss and the elevation, mixed from four places, and the part of them that has a value.
+// at returns the loss and the elevation in degrees, mixed from four places, and the part of them that has a value.
 vec3 at(usampler2D map, vec4 m) {
   vec2 q = (v - m.xy) * m.z;
   ivec2 i = ivec2(floor(q));
@@ -78,7 +82,8 @@ vec3 at(usampler2D map, vec4 m) {
     if (p.x < 0 || p.y < 0 || p.x >= int(m.w) || p.y >= textureSize(map, 0).y) continue;
     uvec2 t = texelFetch(map, p, 0).rg;
     float w = (d.x == 1 ? f.x : 1.0 - f.x) * (d.y == 1 ? f.y : 1.0 - f.y);
-    if (t.r > 0u) s += w * vec3(vec2(t), 1.0);
+    float y = (float(t.g) - 128.0) / 127.0;
+    if (t.r > 0u) s += w * vec3(float(t.r), 90.0 * y * abs(y), 1.0); // the elevation is not linear, so first decode, then mix
   }
   return s;
 }
@@ -104,8 +109,8 @@ void main() {
   if (s.z < 0.4 && u_c.w > 0.0) s = at(u_coarse, u_c);
   }
   float ring = u_edge * (1.0 - smoothstep(0.0, 1.5, abs(u_radius - r) / u_pixel - 0.5)), value = 0.0;
-  if (s.z > 0.0) {
-    float loss = ${LOSS_START}.0 + (s.x / s.z - 1.0) * ${LOSS_STEP}, el = radians((s.y / s.z - 128.0) * ${ANGLE_STEP});
+  if (s.z > 0.0 && s.x / s.z < ${DEEP}) {
+    float loss = ${LOSS_START}.0 + (s.x / s.z - 1.0) * ${LOSS_STEP}, el = radians(s.y / s.z);
     float az = atan(v.x, -v.y) - u_mount.x;
     vec3 d = vec3(cos(el) * cos(az), cos(el) * sin(az), sin(el));
     float ct = cos(u_mount.y), st = sin(u_mount.y), cs = cos(u_mount.z), ss = sin(u_mount.z);
@@ -215,7 +220,7 @@ class Grid {
     const best = this.layers.findLastIndex((x) => x && full(x));
     return [0, 1, 2].map((i) => (i >= best ? this.layers[i] : undefined));
   }
-  /** value mixes the loss and the elevation of the four places around a point, as the shader does. */
+  /** value mixes the loss and the elevation in degrees of the four places around a point, as the shader does. */
   value(e: number, n: number): [number, number] | undefined {
     const inside = (l: Layer) => e >= l.west && n <= l.north && e <= l.west + (l.width - 1) * l.step && n >= l.north - (l.height - 1) * l.step;
     const l = this.details.find((l) => full(l) && inside(l)) ?? this.complete();
@@ -226,10 +231,15 @@ class Grid {
       const p = i + (k & 1), q = j + (k >> 1), w = (k & 1 ? x - i : 1 - x + i) * (k >> 1 ? y - j : 1 - y + j), at = 2 * (q * l.width + p);
       if (p < 0 || q < 0 || p >= l.width || q >= l.height || !l.data[at]) continue;
       loss += w * l.data[at];
-      angle += w * l.data[at + 1];
+      angle += w * elevation(l.data[at + 1]);
       sum += w;
     }
     return sum >= 0.4 ? [loss / sum, angle / sum] : undefined;
+  }
+  /** whole returns the best map of the complete circle: a detail map if it has all of it, because the usual map can be rough. */
+  whole(e: number, n: number): Layer | undefined {
+    const r = this.radius;
+    return this.details.find((l) => full(l) && l.west <= e - r + l.step && l.north >= n + r - l.step && l.west + l.width * l.step >= e + r && l.north - l.height * l.step <= n - r) ?? this.complete();
   }
   /** complete returns the finest map that has all rows. */
   complete() {
@@ -238,8 +248,8 @@ class Grid {
 }
 
 /**
- * marginOf returns the function for the margin of a sector at a place: x and y are m to the east and to the north, and the loss and
- * the angle are as in the map. It is the same formula as in the shader.
+ * marginOf returns the function for the margin of a sector at a place: x and y are m to the east and to the north, and the loss is
+ * as in the map, and the angle is the elevation in degrees. It is the same formula as in the shader.
  */
 function marginOf(s: SectorView): (loss: number, angle: number, x: number, y: number) => number {
   const rad = Math.PI / 180;
@@ -249,7 +259,7 @@ function marginOf(s: SectorView): (loss: number, angle: number, x: number, y: nu
     return c[i % 360] + (c[(i + 1) % 360] - c[i % 360]) * (a - i);
   };
   return (loss, angle, x, y) => {
-    const el = (angle - 128) * ANGLE_STEP * rad, az = Math.atan2(x, y) - s.azimuth * rad, ce = Math.cos(el);
+    const el = angle * rad, az = Math.atan2(x, y) - s.azimuth * rad, ce = Math.cos(el);
     const dx = ce * Math.cos(az), dy = ce * Math.sin(az), dz = Math.sin(el);
     const forward = dx * ct - dz * st, up = dx * st + dz * ct, right = dy * cs - up * ss, top = up * cs + dy * ss;
     return s.budget - LOSS_START - (loss - 1) * LOSS_STEP - (cut(s.antenna.h, Math.atan2(right, forward)) + cut(s.antenna.v, -Math.asin(Math.max(-1, Math.min(1, top))))) * CUT_STEP;
@@ -460,7 +470,7 @@ export class Coverage {
       const margin = marginOf(s)(v[0], v[1], x, y);
       if (margin + offset(s, mode) <= most) continue;
       most = margin + offset(s, mode);
-      best = { id: s.id, margin, signal: margin + offset(s, 'signal'), snr: margin + offset(s, 'snr') };
+      best = { id: s.id, margin, signal: margin + offset(s, 'signal'), snr: margin + offset(s, 'snr'), deep: v[0] >= DEEP };
     }
     return best;
   }
@@ -468,7 +478,7 @@ export class Coverage {
   /** shares calculates the part of all circles for each class of the best sector, and their area in km². The classes have one more value: places without data. */
   shares(list: SectorView[]): { parts: number[]; area: number } | undefined {
     const work = list.flatMap((s) => {
-      const g = this.grid(s), l = g?.complete();
+      const g = this.grid(s), l = g?.whole(s.e, s.n);
       return g && l ? [{ s, l, r: g.radius }] : [];
     });
     if (!work.length) return;
@@ -483,7 +493,7 @@ export class Coverage {
           if (x * x + y * y > r * r) continue;
           const c = Math.round((i * step - l.west) / l.step), d = Math.round((l.north - j * step) / l.step);
           const k = 2 * (d * l.width + c), a = c >= 0 && d >= 0 && c < l.width && d < l.height ? l.data[k] : 0;
-          const m = a ? margin(a, l.data[k + 1], x, y) : -Infinity;
+          const m = !a ? -Infinity : a >= DEEP ? -1000 : margin(a, elevation(l.data[k + 1]), x, y);
           const place = j * 4194304 + i;
           if (!(best.get(place)! >= m)) best.set(place, m);
         }

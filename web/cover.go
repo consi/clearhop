@@ -16,6 +16,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/consi/clearhop/link"
+	"github.com/consi/clearhop/propagation"
 	"github.com/consi/clearhop/ridgeline"
 )
 
@@ -38,24 +39,35 @@ type coverQuery struct {
 type coverResult struct {
 	Step    float64 `json:"step"` // m
 	Seconds float64 `json:"seconds"`
+	Rough   bool    `json:"rough,omitempty"` // the map is only a first look, so a detail map is useful at each zoom
+	// For the range on a free path: the loss at 1 km without gas in dB, and the loss of the gas in dB for each km.
+	Free float64 `json:"free"`
+	Gas  float64 `json:"gas"`
 }
 
 // Coding of the values in a coverage map. 0 = no value.
 const (
 	lossStart   = 50. // dB for the value 1
 	lossStep    = .6
-	angleStep   = .25 // degrees, with an offset of 128
+	lossMost    = 255 // this loss or more: no radio can use it
 	coverPoints = 250 // places from the centre to the edge
 )
 
+// angleCode changes an elevation in degrees to a byte. The steps are small near the horizontal, where the beams of the antennas
+// are, and up to 1.4 degrees for the directions straight up and down. web/ui/src/map/coverage.ts has the other direction.
+func angleCode(el float64) byte {
+	return byte(128 + math.Round(math.Copysign(127*math.Sqrt(math.Min(1, math.Abs(el)/90)), el)))
+}
+
 // cover sends the map three times: first very coarse, then finer, so the browser shows a result at once.
-func (q *session) cover(ctx, session context.Context, r request, run func(context.Context, request) (float64, error)) {
+func (q *session) cover(ctx, session context.Context, r request, run func(context.Context, request) (coverResult, error)) {
 	start := time.Now()
-	step, err := run(ctx, r)
+	v, err := run(ctx, r)
 	if ctx.Err() != nil && session.Err() == nil {
 		err = errors.New("replaced")
 	}
-	a := answer{ID: r.ID, Result: coverResult{step, round(time.Since(start).Seconds(), 2)}}
+	v.Seconds = round(time.Since(start).Seconds(), 2)
+	a := answer{ID: r.ID, Result: v}
 	if err != nil {
 		q.s.failed("coverage", err)
 		a.Result, a.Error = nil, err.Error()
@@ -69,7 +81,8 @@ type lossGrid struct {
 	w, h            int
 	east, north     int // the first place, in steps from the site
 	west, top, step float64
-	samples         int       // see link.Area
+	samples         int // see link.Area
+	rough           bool
 	received, angle []float32 // dBm for a power of 0 dBm, and degrees above the horizontal
 }
 
@@ -83,11 +96,11 @@ func (g *lossGrid) add(r link.Row) {
 
 // known gives the values of the grid to the calculation of another grid around the same site. The grid can be incomplete. A value
 // from a profile with other samples has another error, so it would be visible as a dot.
-func (g *lossGrid) known(step float64, samples int) func(east, north int) (float32, float32, bool) {
-	if g == nil || g.samples != samples {
+func (g *lossGrid) known(a link.Area) func(east, north int) (float32, float32, bool) {
+	if g == nil || g.samples != a.Samples || g.rough != a.Rough {
 		return nil
 	}
-	k := step / g.step
+	k := a.Step / g.step
 	return func(e, n int) (float32, float32, bool) {
 		x, y := float64(e)*k, float64(n)*k
 		i, j := int(x)-g.east, g.north-int(y)
@@ -147,7 +160,7 @@ func (c *lossCache) get(k lossKey) *lossGrid {
 }
 
 // known gives the values of all grids of a key to the calculation of another grid.
-func (c *lossCache) known(k lossKey, step float64, samples int) func(east, north int) (float32, float32, bool) {
+func (c *lossCache) known(k lossKey, a link.Area) func(east, north int) (float32, float32, bool) {
 	c.Lock()
 	defer c.Unlock()
 	var l []func(int, int) (float32, float32, bool)
@@ -155,7 +168,7 @@ func (c *lossCache) known(k lossKey, step float64, samples int) func(east, north
 		if x.key != k {
 			continue
 		}
-		if f := x.grid.known(step, samples); f != nil {
+		if f := x.grid.known(a); f != nil {
 			l = append(l, f)
 		}
 	}
@@ -216,7 +229,7 @@ func (s *Server) prepare(p coverQuery) (tx link.Site, radio link.Radio, area lin
 		err = errors.New("there is no terrain data at the site")
 	}
 	step := math.Max(1, math.Round(p.Radius/coverPoints))
-	return link.Site{Point: at, Height: p.Height}, radio, link.Area{Center: at, Radius: p.Radius, Step: step, Receiver: link.Site{Height: p.ClientHeight}, Samples: usualSamples, Workers: max(1, runtime.GOMAXPROCS(0)-2)}, err
+	return link.Site{Point: at, Height: p.Height}, radio, link.Area{Center: at, Radius: p.Radius, Step: step, Receiver: link.Site{Height: p.ClientHeight}, Samples: usualSamples, Relief: s.engine.Relief, Workers: max(1, runtime.GOMAXPROCS(0)-2)}, err
 }
 
 // The error of a map depends on the samples of each path, see link.Area. The user can wait for a file.
@@ -226,15 +239,20 @@ const (
 	fileSamples  = 3000
 )
 
-func (q *session) runCover(ctx context.Context, r request) (fine float64, err error) {
+// roughRadius is the largest radius in m for which the complete map reads the blocks at all receivers. In a larger circle there
+// are too many of them, so only the detail maps do it.
+const roughRadius = 12e3
+
+func (q *session) runCover(ctx context.Context, r request) (o coverResult, err error) {
 	var p coverQuery
 	if err := json.Unmarshal(r.Params, &p); err != nil {
-		return 0, err
+		return o, err
 	}
 	tx, radio, area, err := q.s.prepare(p)
 	if err != nil {
-		return 0, err
+		return o, err
 	}
+	o.Free, o.Gas = round(propagation.FreeSpace(1, radio.GHz), 2), propagation.GasAttenuation(radio.GHz, propagation.StandardAir)
 	steps := []float64{8, 2, 1}
 	if p.Quick {
 		steps = steps[:1]
@@ -243,8 +261,9 @@ func (q *session) runCover(ctx context.Context, r request) (fine float64, err er
 	for i, k := range steps {
 		a := area
 		a.Step *= k
-		a.Known = last.known(a.Step, a.Samples)
-		g := &lossGrid{step: a.Step, samples: a.Samples}
+		a.Rough = i < 2 || a.Radius > roughRadius
+		a.Known = last.known(a)
+		g := &lossGrid{step: a.Step, samples: a.Samples, rough: a.Rough}
 		// the parts of the work in the three passes
 		from, to := [3]float64{0, .02, .25}[i], [3]float64{.02, .25, 1}[i]
 		if p.Quick {
@@ -257,16 +276,16 @@ func (q *session) runCover(ctx context.Context, r request) (fine float64, err er
 		}
 		done, err := q.turn(ctx, r.ID, room)
 		if err != nil {
-			return 0, err
+			return o, err
 		}
 		err = q.sendCover(ctx, uint32(r.ID), byte(i), tx, radio, a, g, func(v float64) { q.progress(r.ID, from+(to-from)*v) })
 		done()
 		if err != nil {
-			return 0, err
+			return o, err
 		}
-		last, fine = g, a.Step
+		last, o.Step, o.Rough = g, a.Step, a.Rough
 	}
-	return fine, nil
+	return o, nil
 }
 
 // detailQuery asks for more places in a part of the map.
@@ -294,18 +313,18 @@ func (p *detailQuery) limit(a *link.Area) (width, height float64, err error) {
 	return math.Min(b.MaxE-b.MinE, 2*a.Radius), math.Min(b.MaxN-b.MinN, 2*a.Radius), nil
 }
 
-func (q *session) runDetail(ctx context.Context, r request) (step float64, err error) {
+func (q *session) runDetail(ctx context.Context, r request) (o coverResult, err error) {
 	var p detailQuery
 	if err := json.Unmarshal(r.Params, &p); err != nil {
-		return 0, err
+		return o, err
 	}
 	tx, radio, area, err := q.s.prepare(p.coverQuery)
 	if err != nil {
-		return 0, err
+		return o, err
 	}
 	w, h, err := p.limit(&area)
 	if err != nil {
-		return 0, err
+		return o, err
 	}
 	// The nearest one of the usual step divided by 2, 4, 8 and so on, so the maps before and after a zoom have places in common.
 	for area.Samples = fineSamples; area.Step > p.Step*stepRound && area.Step >= 2 && 4*w*h/(area.Step*area.Step) <= mostPlaces; {
@@ -313,18 +332,18 @@ func (q *session) runDetail(ctx context.Context, r request) (step float64, err e
 	}
 	done, err := q.turn(ctx, r.ID, q.s.covers)
 	if err != nil {
-		return 0, err
+		return o, err
 	}
 	defer done()
 	// A movement of the map or a zoom calculates only the new places.
 	key := q.s.lossKey(p.coverQuery)
-	area.Known = q.details.known(key, area.Step, area.Samples)
+	area.Known = q.details.known(key, area)
 	g := &lossGrid{step: area.Step, samples: area.Samples}
 	err = q.sendCover(ctx, uint32(r.ID), passDetail, tx, radio, area, g, func(v float64) { q.progress(r.ID, v) })
 	if len(g.received) > 0 { // also a part of the map is useful for the next one
 		q.details.put(key, g)
 	}
-	return area.Step, err
+	return coverResult{Step: area.Step}, err
 }
 
 // waiting is the progress of a call that waits for the calculations of other users.
@@ -397,8 +416,8 @@ func (q *session) sendCover(ctx context.Context, id uint32, pass byte, tx link.S
 		for i, v := range row.Received {
 			var x, y byte
 			if !math.IsNaN(float64(v)) {
-				x = byte(math.Max(1, math.Min(255, math.Round((-float64(v)-lossStart)/lossStep)+1)))
-				y = byte(math.Max(1, math.Min(255, math.Round(float64(row.Elevation[i])/angleStep)+128)))
+				x = byte(math.Max(1, math.Min(lossMost, math.Round((-float64(v)-lossStart)/lossStep)+1)))
+				y = angleCode(float64(row.Elevation[i]))
 			}
 			loss, angle = append(loss, x-a), append(angle, y-b)
 			a, b = x, y

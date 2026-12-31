@@ -53,12 +53,12 @@ type sectorSite struct {
 	Radius       float64  `json:"radius"` // m
 	GHz          float64  `json:"ghz"`
 	Polarization string   `json:"polarization"`
-	Threshold    float64  `json:"threshold"` // dBm
+	MHz          float64  `json:"mhz"`
+	SNR          float64  `json:"snr"` // dB
 	Sector       sector   `json:"sector"`
 	Gain         float64  `json:"gain"`  // dBi
 	Power        float64  `json:"power"` // dBm
 	Loss         float64  `json:"loss"`  // dB
-	SNR          float64  `json:"snr"`   // that the threshold includes, dB
 }
 
 const mostSectors = 100 // in a file
@@ -236,12 +236,16 @@ func (q *session) coverGrid(ctx context.Context, id int, p exportQuery) (*coverG
 		if err := x.Sector.check(); err != nil {
 			return nil, err
 		}
-		g.need = append(g.need, x.Threshold+math.Max(0, x.Power-c.ClientDBm))
+		threshold, err := q.s.threshold(c.coverQuery, x)
+		if err != nil {
+			return nil, err
+		}
+		g.need = append(g.need, threshold+math.Max(0, x.Power-c.ClientDBm))
 		base := g.need[i]
 		if g.paint != nil && g.paint.Mode == "signal" {
 			base = 0
 		} else if g.paint != nil && g.paint.Mode == "snr" {
-			base = x.Threshold - x.SNR
+			base = threshold - x.SNR
 		}
 		g.base = append(g.base, base)
 		g.names = append(g.names, x.Name)
@@ -296,6 +300,16 @@ func (q *session) coverGrid(ctx context.Context, id int, p exportQuery) (*coverG
 		}
 	}
 	return g, nil
+}
+
+// threshold returns the lowest useful power at the receivers of a sector, in dBm.
+func (s *Server) threshold(p coverQuery, x sectorSite) (float64, error) {
+	if err := errors.Join(limit{"bandwidth", x.MHz, .0001, 10000}.check(), limit{"signal-to-noise ratio", x.SNR, -30, 60}.check()); err != nil {
+		return 0, err
+	}
+	r, err := s.radio(x.GHz, x.Polarization, p.Noise, p.Model, p.Time, p.Trees)
+	r.MHz, r.SNR = x.MHz, x.SNR
+	return r.Sensitivity(), err
 }
 
 // join adds a sector: a place gets its values if its margin is larger.
@@ -375,7 +389,7 @@ func (q *session) lossFor(ctx context.Context, id int, p detailQuery, window *[4
 	if w*h/(p.Step*p.Step) > most {
 		return nil, fmt.Errorf("too many places for this format; the smallest resolution for this area is %.1f m", math.Ceil(10*math.Sqrt(w*h/most))/10)
 	}
-	area.Step, area.Samples = p.Step, fileSamples
+	area.Step, area.Samples, area.Relief = p.Step, fileSamples, nil // a file has the exact profiles
 	key := s.lossKey(p.coverQuery)
 	seen := s.losses.get(key)
 	if seen.has(area) {
@@ -387,7 +401,7 @@ func (q *session) lossFor(ctx context.Context, id int, p detailQuery, window *[4
 	}
 	defer done()
 	area.Workers = max(1, runtime.GOMAXPROCS(0)*3/4) // the other processors stay free for the map
-	area.Known = seen.known(area.Step, area.Samples)
+	area.Known = seen.known(area)
 	g := &lossGrid{step: area.Step, samples: area.Samples}
 	last := time.Now()
 	for row, err := range link.Cover(ctx, s.st, tx, radio, area) {

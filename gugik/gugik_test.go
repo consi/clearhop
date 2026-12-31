@@ -316,20 +316,20 @@ func TestInstall(t *testing.T) {
 }
 
 // TestImportAndFetch puts an imported area and sheets from the server into one tile.
-func TestImportAndFetch(t *testing.T) {
-	srv := newServer(t)
-	dir := t.TempDir()
-	c := &Client{HTTP: srv.Client(), Base: srv.URL + "/", Cover: srv.URL + "/cover/"}
+// countyPart makes a part of an export file: one block of a county that also has sheets at the corner of the test server, but
+// far from them. The value at is the number of the block.
+func countyPart(t *testing.T) (id ridgeline.TileID, corner ridgeline.Point, code string, at int, part []byte) {
+	t.Helper()
 	m, err := poland.Borders()
 	if err != nil {
 		t.Fatal(err)
 	}
-	id := ridgeline.TileID{E: 30, N: 32}
-	corner := ridgeline.Point{E: cornerE - 100, N: cornerN + 200}
-	code := m.At(corner).Municipality()[:4]
+	id = ridgeline.TileID{E: 30, N: 32}
+	corner = ridgeline.Point{E: cornerE - 100, N: cornerN + 200}
+	code = m.At(corner).Municipality()[:4]
 	touch := m.TileUnits(id).Touch(code)
 	// the imported part: one block row far from the sheets, in the same county
-	at := -1
+	at = -1
 	for k, ok := range touch {
 		if x, y := k%blkW, k/blkW; ok && x > 20 && y > 180 {
 			at = k
@@ -343,10 +343,18 @@ func TestImportAndFetch(t *testing.T) {
 	for i := range 64 {
 		cells[(at/blkW*8+i/8)*cellsW+at%blkW*8+i%8] = 1
 	}
-	part, _, err := ridgeline.EncodeTile(t.Context(), ridgeline.TileSpec{ID: id, Sources: []ridgeline.Source{{Kind: ridgeline.NoData}, {Kind: ridgeline.LidarEVRF, Year: 2020, StepCM: 100, SigmaTerrain: 5, SigmaSurface: 5}}, CellSource: cells}, level(7700))
+	part, _, err = ridgeline.EncodeTile(t.Context(), ridgeline.TileSpec{ID: id, Sources: []ridgeline.Source{{Kind: ridgeline.NoData}, {Kind: ridgeline.LidarEVRF, Year: 2020, StepCM: 100, SigmaTerrain: 5, SigmaSurface: 5}}, CellSource: cells}, level(7700))
 	if err != nil {
 		t.Fatal(err)
 	}
+	return
+}
+
+func TestImportAndFetch(t *testing.T) {
+	srv := newServer(t)
+	dir := t.TempDir()
+	c := &Client{HTTP: srv.Client(), Base: srv.URL + "/", Cover: srv.URL + "/cover/"}
+	id, corner, code, at, part := countyPart(t)
 	cat, _ := OpenCatalog(dir)
 	cat.AddImport("county:"+code, "County", ImportEntry{File: "x.rlef", Code: code, Total: 1})
 	if _, err := cat.MergeTile(t.Context(), id, part, []string{"s1"}, []string{"county:" + code}, new(sync.Mutex)); err != nil {
@@ -445,6 +453,98 @@ func TestInstallErrors(t *testing.T) {
 	}
 }
 
+// An import changes a tile after the plan of a fetch. The fetch must keep the imported data and the entries of the catalog.
+func TestImportDuringFetch(t *testing.T) {
+	srv := newServer(t)
+	dir := t.TempDir()
+	c := &Client{HTTP: srv.Client(), Base: srv.URL + "/", Cover: srv.URL + "/cover/"}
+	id, corner, code, at, part := countyPart(t)
+	sheets, err := c.Sheets(t.Context(), ridgeline.Bounds{MinE: cornerE - 300, MinN: cornerN - 300, MaxE: cornerE + 300, MaxN: cornerN + 300})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat, _ := OpenCatalog(dir)
+	cat.Want("west", "West", map[string][]Sheet{"A": Choose(sheets["A"])}, nil, false)
+	if err := errors.Join(cat.FindCover(t.Context(), c, nil), cat.Save()); err != nil {
+		t.Fatal(err)
+	}
+	key := "county:" + code
+	var once sync.Once
+	in := &Installer{Client: c, Catalog: cat, Cache: filepath.Join(dir, "cache"), Observe: func(e Event) {
+		if e.Kind != TileStart {
+			return
+		}
+		once.Do(func() { // another process
+			other, err := OpenCatalog(dir)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			other.AddImport(key, "County", ImportEntry{File: "x.rlef", Code: code, Total: 1})
+			if _, err := other.MergeTile(t.Context(), id, part, []string{"s1"}, []string{key}, new(sync.Mutex)); err != nil {
+				t.Error(err)
+			}
+		})
+	}}
+	if err := in.Run(t.Context(), cat.Jobs(nil)); err != nil {
+		t.Fatal(err)
+	}
+	disk, err := OpenCatalog(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if disk.Area("west") == nil || disk.Area(key) == nil || len(disk.Area(key).Import.Tiles) != 1 || len(disk.Jobs(nil)) != 0 {
+		t.Errorf("the catalog lost a change: %+v", disk.Areas)
+	}
+	if p, err := disk.CheckFiles(true, nil); err != nil || len(p) != 0 {
+		t.Error(p, err)
+	}
+	st, err := ridgeline.Open(dir, ridgeline.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cur := st.Cursor()
+	defer cur.Close()
+	b := id.Bounds()
+	v, e1 := cur.At(ridgeline.Point{E: b.MinE + float64(at%blkW*64+30), N: b.MaxN - float64(at/blkW*64+30)})
+	w, e2 := cur.At(corner)
+	if err := errors.Join(e1, e2); err != nil || !v.HasData() || !w.HasData() {
+		t.Error("imported place:", v.Kind, "sheet:", w.Kind, err)
+	}
+}
+
+// Many processes write the catalog at the same time.
+func TestSaveTogether(t *testing.T) {
+	dir := t.TempDir()
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Go(func() {
+			c, err := OpenCatalog(dir)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			for k := range 5 {
+				c.AddImport(fmt.Sprint("area", i, k), "x", ImportEntry{ID: "a"})
+				c.Tiles[fmt.Sprintf("%d/%d", i, k)] = TileEntry{Bytes: k}
+				if k == 4 {
+					c.Drop(fmt.Sprint("area", i, 0))
+					delete(c.Tiles, fmt.Sprintf("%d/0", i))
+				}
+				if err := c.Save(); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	c, err := OpenCatalog(dir)
+	if err != nil || len(c.Areas) != 32 || len(c.Tiles) != 32 {
+		t.Error("areas:", len(c.Areas), "tiles:", len(c.Tiles), err)
+	}
+}
+
 func TestLock(t *testing.T) {
 	dir := t.TempDir()
 	unlock, err := Lock(dir)
@@ -454,7 +554,20 @@ func TestLock(t *testing.T) {
 	if _, err := Lock(dir); !errors.Is(err, ErrLocked) {
 		t.Error("two locks at the same time:", err)
 	}
+	if _, err := Share(dir); !errors.Is(err, ErrLocked) {
+		t.Error("an old program works alone:", err)
+	}
 	unlock()
+	a, e1 := Share(dir)
+	b, e2 := Share(dir)
+	if err := errors.Join(e1, e2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Lock(dir); !errors.Is(err, ErrLocked) {
+		t.Error("a lock beside a shared one:", err)
+	}
+	a()
+	b()
 	if u, err := Lock(dir); err != nil {
 		t.Error(err)
 	} else {

@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	overviewMagic = "LPOV\x01"
+	overviewMagic = "LPOV\x03"
 	overviewSize  = ridgeline.TileSize >> overviewLevel // cells on the side of the finest level
 	coarseLevel   = 8                                   // the levels from here stay in memory
 )
@@ -27,7 +27,8 @@ type layer struct {
 	terrain []int16  // dm, or noData
 	object  []uint16 // cm
 	class   []uint8
-	quality []uint8 // same n, or half of it at the finest level, because it has no smaller cells than 64 m
+	quality []uint8           // same n, or half of it at the finest level, because it has no smaller cells than 64 m
+	relief  *ridgeline.Relief // only after buildOverview, without Terrain
 }
 
 const noData = -1 << 15
@@ -45,7 +46,7 @@ func overviewPath(dir string, id ridgeline.TileID) string {
 // buildOverview reads a complete store tile with all processors.
 func buildOverview(ctx context.Context, st *ridgeline.Store, id ridgeline.TileID) (*layer, error) {
 	const n = overviewSize
-	l := &layer{n, make([]int16, n*n), make([]uint16, n*n), make([]uint8, n*n), make([]uint8, n*n/4)}
+	l := &layer{n, make([]int16, n*n), make([]uint16, n*n), make([]uint8, n*n), make([]uint8, n*n/4), &ridgeline.Relief{Solid: make([]uint8, n*n), Crown: make([]uint8, n*n), Trees: make([]uint8, n*n)}}
 	for i := range l.terrain {
 		l.terrain[i] = noData
 	}
@@ -84,6 +85,11 @@ func buildOverview(ctx context.Context, st *ridgeline.Store, id ridgeline.TileID
 						errs[w] = err
 						return
 					}
+					relief, err := cur.Relief(q)
+					if err != nil {
+						errs[w] = err
+						return
+					}
 					x, y := int(q.E-b.MinE)>>overviewLevel, int(b.MaxN-q.N)>>overviewLevel
 					for i := range 4 {
 						k := (y+i/2)*n + x + i%2
@@ -91,6 +97,8 @@ func buildOverview(ctx context.Context, st *ridgeline.Store, id ridgeline.TileID
 							continue
 						}
 						l.terrain[k], l.object[k], l.class[k] = int16((c.t[i]+5)/10), uint16(c.o[i]), uint8(c.c[i])
+						top := func(v int32) uint8 { return uint8(min(255, (v+ridgeline.ReliefTopUnit/2)/ridgeline.ReliefTopUnit)) }
+						l.relief.Solid[k], l.relief.Crown[k], l.relief.Trees[k] = top(relief[i].Solid), top(relief[i].Crown), uint8(relief[i].Trees*100+.5)
 					}
 					l.quality[y/2*n/2+x/2] = q.ErrorCode()
 				}
@@ -104,7 +112,7 @@ func buildOverview(ctx context.Context, st *ridgeline.Store, id ridgeline.TileID
 // half makes the next level.
 func (l *layer) half() *layer {
 	n := l.n / 2
-	o := &layer{n, make([]int16, n*n), make([]uint16, n*n), make([]uint8, n*n), l.quality}
+	o := &layer{n, make([]int16, n*n), make([]uint16, n*n), make([]uint8, n*n), l.quality, nil}
 	for i := range n * n {
 		var t, h, k int32
 		var class [4]uint8
@@ -184,10 +192,19 @@ func (l *layer) bytes(s stamp) []byte {
 	put(appendSmooth(nil, widen(l.object), l.n, 0, 40))
 	put(appendClasses(nil, widen(l.class), l.n))
 	put(appendClasses(nil, widen(l.quality), l.n/2))
+	// The relief has the crowns above the solid tops, because most places have no trees.
+	trees := widen(l.relief.Crown)
+	for i, v := range l.relief.Solid {
+		trees[i] = max(0, trees[i]-int32(v))
+	}
+	put(appendSmooth(nil, widen(l.relief.Solid), l.n, 0, 0))
+	put(appendSmooth(nil, trees, l.n, 0, 1))
+	put(appendSmooth(nil, widen(l.relief.Trees), l.n, 0, 4))
 	return le.AppendUint32(o, crc32.ChecksumIEEE(o))
 }
 
-func parseLayer(d []byte, s stamp) (l *layer, err error) {
+// overviewParts examines the file of an overview and returns its parts.
+func overviewParts(d []byte, s stamp) (o [][]byte, err error) {
 	defer guard(&err)
 	le := binary.LittleEndian
 	h := len(overviewMagic)
@@ -197,35 +214,88 @@ func parseLayer(d []byte, s stamp) (l *layer, err error) {
 	if (stamp{int64(le.Uint64(d[h:])), int64(le.Uint64(d[h+8:]))}) != s {
 		return nil, fmt.Errorf("view: old overview")
 	}
-	d = d[h+16 : len(d)-4]
-	get := func() []byte { n, k := binary.Uvarint(d); b := d[k : k+int(n)]; d = d[k+int(n):]; return b }
+	for d = d[h+16 : len(d)-4]; len(d) > 0; {
+		n, k := binary.Uvarint(d)
+		o, d = append(o, d[k:k+int(n)]), d[k+int(n):]
+	}
+	if len(o) != 7 {
+		return nil, ErrCorrupt
+	}
+	return o, nil
+}
+
+func parseLayer(d []byte, s stamp) (l *layer, err error) {
+	parts, err := overviewParts(d, s)
+	if err != nil {
+		return nil, err
+	}
+	defer guard(&err)
 	const n = overviewSize
 	l = &layer{n: n}
-	b := get()
-	k, m := binary.Uvarint(b)
-	mask, b := b[m:m+int(k)], b[m+int(k):]
-	t, e1 := decodeSmooth(b, n, 0)
-	o, e2 := decodeSmooth(get(), n, 0)
-	c, e3 := decodeClasses(get(), n)
-	q, e4 := decodeClasses(get(), n/2)
+	t, e1 := parseTerrain(parts[0])
+	o, e2 := decodeSmooth(parts[1], n, 0)
+	c, e3 := decodeClasses(parts[2], n)
+	q, e4 := decodeClasses(parts[3], n/2)
 	if err := errors.Join(e1, e2, e3, e4); err != nil {
 		return nil, err
 	}
 	for i := range o {
 		o[i] = max(0, o[i])
 	}
-	if l.terrain, l.object, l.class, l.quality = narrow[int16](t), narrow[uint16](o), narrow[uint8](c), narrow[uint8](q); len(mask) > 0 {
-		v, err := decodeClasses(mask, n)
+	l.terrain, l.object, l.class, l.quality = t, narrow[uint16](o), narrow[uint8](c), narrow[uint8](q)
+	return l, nil
+}
+
+// parseTerrain decodes the first part of an overview.
+func parseTerrain(b []byte) (o []int16, err error) {
+	defer guard(&err)
+	k, m := binary.Uvarint(b)
+	mask, b := b[m:m+int(k)], b[m+int(k):]
+	t, err := decodeSmooth(b, overviewSize, 0)
+	if err != nil {
+		return nil, err
+	}
+	if o = narrow[int16](t); len(mask) > 0 {
+		v, err := decodeClasses(mask, overviewSize)
 		if err != nil {
 			return nil, err
 		}
 		for i, x := range v {
 			if x == 0 {
-				l.terrain[i] = noData
+				o[i] = noData
 			}
 		}
 	}
-	return l, nil
+	return o, nil
+}
+
+// loadRelief reads the relief from the file of an overview.
+func loadRelief(dir string, id ridgeline.TileID, s stamp) (*ridgeline.Relief, error) {
+	d, err := os.ReadFile(overviewPath(dir, id))
+	if err != nil {
+		return nil, err
+	}
+	p, err := overviewParts(d, s)
+	if err != nil {
+		return nil, err
+	}
+	var o ridgeline.Relief
+	var solid, trees, part []int32
+	var errs [4]error
+	var wg sync.WaitGroup
+	wg.Go(func() { o.Terrain, errs[0] = parseTerrain(p[0]) })
+	wg.Go(func() { solid, errs[1] = decodeSmooth(p[4], overviewSize, 0) })
+	wg.Go(func() { trees, errs[2] = decodeSmooth(p[5], overviewSize, 0) })
+	wg.Go(func() { part, errs[3] = decodeSmooth(p[6], overviewSize, 0) })
+	wg.Wait()
+	if err := errors.Join(errs[:]...); err != nil {
+		return nil, err
+	}
+	for i, v := range trees {
+		trees[i], part[i] = max(0, min(255, v+solid[i])), max(0, min(100, part[i]))
+	}
+	o.Solid, o.Crown, o.Trees = narrow[uint8](solid), narrow[uint8](trees), narrow[uint8](part)
+	return &o, nil
 }
 
 // loadOverview reads the file of an overview. It gives an error if the file is old or damaged.

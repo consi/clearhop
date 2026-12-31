@@ -30,7 +30,7 @@ Planes is a set of bits for the planes of a view tile ([FORMAT.md](../ridgeline/
 | Width and height of the map, index of the first row (0 = north), number of rows | 4 x u16 |
 | Loss of all places, then the elevation of all places | deflate |
 
-Each byte is the difference to the place in the west. In a row, the first place has no difference. Loss: 0 = no value, 1 = 50 dB, and each step is 0.6 dB. Elevation from the sector to the client: 128 = horizontal, and each step is 0.25 degrees. The loss is for isotropic antennas. The browser applies the pattern, azimuth, tilt, skew, power and threshold.
+Each byte is the difference to the place in the west. In a row, the first place has no difference. Loss: 0 = no value, 1 = 50 dB, and each step is 0.6 dB. 255 is this loss or more, so a place with it has no signal. Elevation from the sector to the client: 128 = horizontal, and a value v is 90 x ((v - 128) / 127)² degrees, positive upward above 128 and negative below it. The loss is for isotropic antennas. The browser applies the pattern, azimuth, tilt, skew, power and threshold.
 
 ## Text messages
 
@@ -55,7 +55,7 @@ An antenna has the name, the gain in dBi, two beam widths, and the cuts `h` and 
 
 In `link`, `cover` and `export`, `trees` is `model` (over the trees or through them), `solid` or `none`.
 
-The browser asks for the sectors of a plan one after the other. Sectors with the same place, height, radius, frequency and polarization need only one map. A new `cover` or `detail` stops the last one, which then gets the error "replaced". A new `cover` also stops the detail map.
+The browser asks for the sectors of a plan one after the other. Sectors with the same place, height, radius, frequency and polarization need only one map. A new `cover` or `detail` stops the last one, which then gets the error "replaced". A new `cover` also stops the detail map. The answer of `cover` has `rough` if the map is only a first look: then a detail map is better at each zoom. It also has the free space loss at 1 km (`free`, dB) and the gas loss (`gas`, dB/km), for the range on a free path.
 
 During `cover`, `detail` and `export`, the server sends `{"event": "progress", "id", "done"}`. The value of `done` is from 0 to 1, or -1 while the call waits for the calculations of other users.
 

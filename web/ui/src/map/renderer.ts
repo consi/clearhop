@@ -1,4 +1,6 @@
+import { Baker } from './baker.ts';
 import { APRON, SIZE } from './codec.ts';
+import type { Shapes } from './shapes.ts';
 import type { Camera } from './camera.ts';
 import { Coverage, type SectorView } from './coverage.ts';
 import { paintOf } from './palette.ts';
@@ -21,12 +23,13 @@ precision highp float;
 precision highp usampler2D;
 in vec2 v;
 out vec4 color;
-uniform sampler2D u_terrain, u_objects, u_ramp;
+uniform sampler2D u_terrain, u_objects, u_ramp, u_shapes;
 uniform usampler2D u_cover, u_quality;
 uniform vec4 u_cover_color[8];
 uniform vec3 u_tree0, u_tree1, u_building, u_shadow, u_light, u_contour_color;
 uniform vec4 u_size;   // texels: objects, cover, quality; 0 = no data. Then the strength of the cover colours.
 uniform vec2 u_range;  // height of the start of the ramp, 1 / length
+uniform bool u_shaped;
 uniform float u_base, u_relief, u_local, u_interval, u_pixel, u_fade, u_canopy;
 
 vec4 tint(int c) { return u_cover_color[c & 7]; }
@@ -58,6 +61,15 @@ void main() {
     c = c * (1.0 - mixed.a) + mixed.rgb;
   }
   vec2 slope = t.gb;
+  float light = 0.0;
+  if (u_shaped) { // outlines of roofs and crowns
+    vec3 s = texture(u_shapes, v / 256.0).rgb;
+    float high = texture(u_objects, (v * (u_size.x - 2.0) / 256.0 + 1.0) / u_size.x).r;
+    c = mix(c, mix(u_tree0, u_tree1, clamp(high / 28.0, 0.0, 1.0)), s.g * 0.92);
+    c = mix(c, u_building, s.r * 0.96);
+    slope *= 1.0 - max(s.r, s.g);
+    light = s.b * 2.0 - 1.004;
+  } else
   if (u_size.x > 0.0) {
     vec3 o = texture(u_objects, (v * (u_size.x - 2.0) / 256.0 + 1.0) / u_size.x).rgb;
     float there = smoothstep(1.0, 3.0, o.r) * (1.0 - open_ground);
@@ -73,6 +85,9 @@ void main() {
     float d = (s - 0.7071) / 0.7071;
     c = d < 0.0 ? mix(c, c * u_shadow * 1.4, clamp(-d * 1.15, 0.0, 0.9)) : mix(c, u_light, clamp(d * 1.1, 0.0, 0.6));
   }
+
+  if (light < 0.0) c = mix(c, c * u_shadow * 1.6, min(1.0, -light * 1.35));
+  else c = mix(c, u_light, light * 0.62);
 
   if (u_interval > 0.0) {
     float steep = length(t.gb) * u_pixel; // height difference in one pixel
@@ -97,6 +112,9 @@ void main() {
 export interface Textures {
   terrain?: WebGLTexture;
   objects?: WebGLTexture;
+  /** roofs and crowns as a picture, see Baker, and its size in pixels */
+  shapes?: WebGLTexture;
+  shapeSize: number;
   cover?: WebGLTexture;
   quality?: WebGLTexture;
   objectSize: number;
@@ -110,6 +128,8 @@ export interface Placed { level: number; x: number; y: number; textures: Texture
 export class Renderer {
   readonly gl: WebGL2RenderingContext;
   private program!: WebGLProgram;
+  private quad!: WebGLVertexArrayObject;
+  private baker: Baker | undefined;
   readonly coverage = new Coverage();
   private at: Record<string, WebGLUniformLocation | null> = {};
   private ramp!: WebGLTexture;
@@ -150,8 +170,10 @@ export class Renderer {
       const name = gl.getActiveUniform(p, i)!.name;
       this.at[name.replace('[0]', '')] = gl.getUniformLocation(p, name);
     }
-    ['u_terrain', 'u_objects', 'u_cover', 'u_quality', 'u_ramp'].forEach((name, i) => gl.uniform1i(this.at[name], i));
-    gl.bindVertexArray(gl.createVertexArray());
+    ['u_terrain', 'u_objects', 'u_cover', 'u_quality', 'u_ramp', 'u_shapes'].forEach((name, i) => gl.uniform1i(this.at[name], i));
+    this.baker = undefined;
+    this.quad = gl.createVertexArray()!;
+    gl.bindVertexArray(this.quad);
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
@@ -189,8 +211,24 @@ export class Renderer {
     if (d.cover) o.coverSize = d.coverSize;
     if (d.quality) o.qualitySize = d.qualitySize;
   }
+  /** bake draws the shapes of a tile again, with a number of pixels for its side. */
+  bake(o: Textures, s: Shapes, size: number) {
+    if (o.shapes) this.gl.deleteTexture(o.shapes);
+    this.baker ??= new Baker(this.gl);
+    o.shapes = this.baker.bake(s, size);
+    o.shapeSize = size;
+    this.gl.bindVertexArray(this.quad);
+    this.gl.blendEquation(this.gl.FUNC_ADD);
+    this.gl.blendFunc(this.gl.ONE, this.gl.ONE_MINUS_SRC_ALPHA);
+  }
+  /** strip removes the picture of the shapes. */
+  strip(o: Textures) {
+    if (o.shapes) this.gl.deleteTexture(o.shapes);
+    o.shapes = undefined;
+    o.shapeSize = 0;
+  }
   release(o: Textures) {
-    for (const t of [o.terrain, o.objects, o.cover, o.quality]) if (t) this.gl.deleteTexture(t);
+    for (const t of [o.terrain, o.objects, o.shapes, o.cover, o.quality]) if (t) this.gl.deleteTexture(t);
   }
 
   private setTheme(t: Theme) {
@@ -259,6 +297,8 @@ export class Renderer {
       gl.uniform1f(this.at.u_fade, t.fade);
       bind(0, x.terrain);
       bind(1, o || x.terrain);
+      gl.uniform1i(this.at.u_shaped, o && x.shapes ? 1 : 0);
+      bind(5, (o && x.shapes) || x.terrain);
       bind(2, c || this.none);
       bind(3, q || this.none);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);

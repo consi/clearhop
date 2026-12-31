@@ -1,7 +1,8 @@
 import { SIZE } from './codec.ts';
 import type { Camera } from './camera.ts';
 import type { Placed, Renderer, Textures } from './renderer.ts';
-import { keyText, MAX_LEVEL, type Decoded, type Item, type Key } from './types.ts';
+import type { Shapes } from './shapes.ts';
+import { COVER, keyText, MAX_LEVEL, OBJECTS, SHAPE_LEVEL, type Decoded, type Item, type Key } from './types.ts';
 
 interface Tile extends Key {
   textures: Textures;
@@ -14,6 +15,9 @@ interface Tile extends Key {
   low: number;
   high: number;
   wanted: boolean;
+  shapes?: Shapes;
+  /** the picture of the shapes is older than the shapes */
+  stale: boolean;
 }
 
 const FADE = 140; // ms
@@ -28,13 +32,36 @@ export class Tiles {
   range: [number, number] = [0, 200];
   waiting = 0;
 
-  constructor(private renderer: Renderer, private ask: (type: 'want' | 'cancel', items: Item[]) => void) {}
+  constructor(private renderer: Renderer, private ask: (type: 'want' | 'cancel', items: Item[]) => void, private look: (keys: Key[]) => void) {}
 
   /**
    * level selects cells of 0.8 to 1.6 pixels, or 1.1 to 2.2 pixels on a screen with small pixels. More detail is not visible.
    */
   static level(cam: Camera, ratio: number): number {
     return Math.min(MAX_LEVEL, Math.max(0, Math.floor(Math.log2(((ratio > 1.4 ? 2.2 : 1.6) * cam.scale) / ratio))));
+  }
+
+  /** shape keeps the new shapes of a tile. */
+  shape(s: Shapes) {
+    const t = this.all.get(keyText(s));
+    if (!t) return;
+    t.shapes = s;
+    t.stale = true;
+  }
+
+  /** bake draws the shapes of the visible tiles. Each picture has the size that the tile has on the screen, or up to two times as many pixels. */
+  private bake(cam: Camera, ratio: number, list: Iterable<Tile>, now: number): boolean {
+    const end = now + 3;
+    let left = 6;
+    for (const t of list) {
+      if (!t.shapes) continue;
+      const side = ((SIZE * 2 ** t.level) / cam.scale) * ratio, size = Math.min(2048, Math.max(256, 2 ** Math.ceil(Math.log2(side) - 0.05))), old = t.textures.shapeSize;
+      if (!t.stale && old && size <= old && size * 2 >= old) continue;
+      if (left-- <= 0 || performance.now() > end) return true;
+      this.renderer.bake(t.textures, t.shapes, size);
+      t.stale = false;
+    }
+    return false;
   }
 
   receive(d: Decoded) {
@@ -71,8 +98,7 @@ export class Tiles {
   refresh() {
     for (const t of this.all.values()) {
       if (t.partial) {
-        t.have = 0;
-        t.partial = false;
+        t.have = 0; // it stays partial until the new answer, so the tiles around it show through
       }
     }
     this.lastPlan = '';
@@ -119,6 +145,7 @@ export class Tiles {
     if (coarse > level) add(coarse, this.span(cam, coarse, 300));
     add(level, near);
     add(level, far);
+    this.look(level <= SHAPE_LEVEL ? list.filter((k) => k.level === level) : []);
     const want: Item[] = [], keys = new Set<string>();
     for (const t of this.all.values()) t.wanted = false;
     for (const k of list) {
@@ -127,11 +154,12 @@ export class Tiles {
       keys.add(id);
       let t = this.all.get(id);
       if (!t) {
-        t = { ...k, textures: { objectSize: 0, coverSize: 0, qualitySize: 0, base: 0 }, have: 0, pending: 0, partial: false, failed: 0, born: 0, used: this.frame, low: 0, high: 0, wanted: true };
+        t = { ...k, textures: { shapeSize: 0, objectSize: 0, coverSize: 0, qualitySize: 0, base: 0 }, have: 0, pending: 0, partial: false, failed: 0, born: 0, used: this.frame, stale: false, low: 0, high: 0, wanted: true };
         this.all.set(id, t);
       }
       t.wanted = true;
-      const p = planes & ~(t.have | t.pending);
+      let p = planes & ~(t.have | t.pending);
+      if (p & OBJECTS && k.level <= SHAPE_LEVEL) p |= COVER; // the decoder needs both at the same time
       if (p) {
         want.push({ ...k, planes: p });
         t.pending |= p;
@@ -172,9 +200,9 @@ export class Tiles {
           low = Math.min(low, t.low);
           high = Math.max(high, t.high);
           if (fade < 1) moves = true;
-        } else if (t && t.have & 1) continue; // no data here
+        } else if (t && t.have & 1 && !t.partial) continue; // no data here
         else this.waiting++;
-        if (fade >= 1) continue;
+        if (fade >= 1 && !t!.partial) continue; // a partial tile has holes, and other levels can fill them
         let parent = false;
         for (let k = 1; level + k <= MAX_LEVEL && !parent; k++) {
           const p = this.all.get(`${level + k}/${x >> k}/${y >> k}`);
@@ -202,11 +230,17 @@ export class Tiles {
     }
     // The sharp tiles of this level come last, and finer ones that replace a missing tile before them.
     const list = [...draw].sort(([a], [b]) => (a.level === level ? 1 : 0) - (b.level === level ? 1 : 0) || b.level - a.level).map(([t, fade]) => ({ level: t.level, x: t.x, y: t.y, textures: t.textures, fade }));
+    if (this.bake(cam, ratio, [...draw.keys()].filter((t) => t.level <= SHAPE_LEVEL), performance.now())) moves = true;
     this.trim(draw.size);
     return { list, moves };
   }
 
   private trim(visible: number) {
+    let pixels = 0; // of the pictures that are not on the screen; they can be made again at once
+    for (const t of [...this.all.values()].filter((t) => t.textures.shapeSize && t.used < this.frame).sort((a, b) => b.used - a.used)) {
+      pixels += t.textures.shapeSize ** 2;
+      if (pixels > 16e6) this.renderer.strip(t.textures);
+    }
     const limit = Math.max(260, visible * 3);
     if (this.all.size <= limit) return;
     const old = [...this.all].filter(([, t]) => !t.wanted && t.used < this.frame - 30).sort(([, a], [, b]) => a.used - b.used);

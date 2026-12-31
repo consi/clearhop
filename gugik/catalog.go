@@ -1,6 +1,7 @@
 package gugik
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -31,6 +32,7 @@ type Catalog struct {
 	Tiles   map[string]TileEntry `json:"tiles"`  // built, by tile ID
 	Cover   map[string]string    `json:"cover"`  // wanted date of the land cover package, by county
 	dir     string
+	base    []byte // the file as this process knows it
 }
 
 // AreaEntry is one requested area.
@@ -82,6 +84,7 @@ func OpenCatalog(dir string) (*Catalog, error) {
 	if err := json.Unmarshal(b, c); err != nil {
 		return nil, fmt.Errorf("%s: %w", filepath.Join(dir, catalogName), err)
 	}
+	c.base = b
 	if c.Version != 1 {
 		return nil, fmt.Errorf("%s has version %d; this program knows version 1", catalogName, c.Version)
 	}
@@ -97,13 +100,129 @@ func OpenCatalog(dir string) (*Catalog, error) {
 	return c, nil
 }
 
-// Save writes the catalog atomically. It has no indents, because a large installation writes many megabytes after each tile.
+// Save writes the catalog atomically, together with the changes that other processes wrote. It has no indents, because a large
+// installation writes many megabytes after each tile.
 func (c *Catalog) Save() error {
+	unlock, err := waitLock(context.Background(), filepath.Join(c.dir, locksDir, "catalog")) // a write needs only a moment
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := c.sync(); err != nil {
+		return err
+	}
 	b, err := json.Marshal(c)
 	if err != nil {
 		return err
 	}
-	return ridgeline.WriteFileAtomic(filepath.Join(c.dir, catalogName), append(b, '\n'))
+	b = append(b, '\n')
+	if err := ridgeline.WriteFileAtomic(filepath.Join(c.dir, catalogName), b); err != nil {
+		return err
+	}
+	c.base = b
+	return nil
+}
+
+// sync reads the changes of other processes. The entries that this process changed stay as they are.
+func (c *Catalog) sync() error {
+	b, err := os.ReadFile(filepath.Join(c.dir, catalogName))
+	if errors.Is(err, fs.ErrNotExist) || err == nil && bytes.Equal(b, c.base) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	disk, err := OpenCatalog(c.dir)
+	if err != nil {
+		return err
+	}
+	type parts struct {
+		Areas  []json.RawMessage          `json:"areas"`
+		Sheets map[string]json.RawMessage `json:"sheets"`
+		Tiles  map[string]json.RawMessage `json:"tiles"`
+		Cover  map[string]json.RawMessage `json:"cover"`
+	}
+	var old parts
+	if len(c.base) > 0 {
+		if err := json.Unmarshal(c.base, &old); err != nil {
+			return err
+		}
+	}
+	areas := map[string]json.RawMessage{}
+	for _, a := range old.Areas {
+		var k struct{ Key string }
+		if err := json.Unmarshal(a, &k); err != nil {
+			return err
+		}
+		areas[k.Key] = a
+	}
+	mine, theirs := map[string]AreaEntry{}, map[string]AreaEntry{}
+	var order []string
+	for _, a := range disk.Areas {
+		theirs[a.Key] = a
+		order = append(order, a.Key)
+	}
+	for _, a := range c.Areas {
+		if t, ok := theirs[a.Key]; ok && a.Import != nil && t.Import != nil && a.Import.ID == t.Import.ID { // two imports of the same file
+			m := *a.Import
+			m.Tiles = slices.Clone(m.Tiles)
+			for _, k := range t.Import.Tiles {
+				if !slices.Contains(m.Tiles, k) {
+					m.Tiles = append(m.Tiles, k)
+				}
+			}
+			a.Import = &m
+		} else if !ok {
+			order = append(order, a.Key)
+		}
+		mine[a.Key] = a
+	}
+	all, err := merge(mine, theirs, areas)
+	if err != nil {
+		return err
+	}
+	c.Areas = nil
+	for _, k := range order {
+		if a, ok := all[k]; ok {
+			c.Areas = append(c.Areas, a)
+		}
+	}
+	var e1, e2, e3 error
+	c.Sheets, e1 = merge(c.Sheets, disk.Sheets, old.Sheets)
+	c.Tiles, e2 = merge(c.Tiles, disk.Tiles, old.Tiles)
+	c.Cover, e3 = merge(c.Cover, disk.Cover, old.Cover)
+	c.base = disk.base
+	return errors.Join(e1, e2, e3)
+}
+
+// merge puts the entries of mine that are different from old into theirs.
+func merge[V any](mine, theirs map[string]V, old map[string]json.RawMessage) (map[string]V, error) {
+	for k, v := range mine {
+		b, err := json.Marshal(v)
+		if err != nil {
+			return nil, err
+		}
+		if o := old[k]; !bytes.Equal(b, o) {
+			if o != nil { // another version of the program can write the same values in another form
+				var w V
+				if err := json.Unmarshal(o, &w); err != nil {
+					return nil, err
+				}
+				if o, err = json.Marshal(w); err != nil {
+					return nil, err
+				}
+			}
+			if !bytes.Equal(b, o) {
+				theirs[k] = v
+			}
+		}
+	}
+	for k := range old {
+		if _, ok := mine[k]; !ok {
+			delete(theirs, k)
+		}
+	}
+	return theirs, nil
 }
 
 // Area returns the entry with the given key, or nil.
@@ -216,6 +335,22 @@ type TileJob struct {
 	margin  *margin           // nil = the tile has no margin
 	keep    []string          // imported areas in the tile
 	held    []bool            // blocks of the imported areas; nil = none
+	crc     uint32            // of the tile that the plan knows
+	marks   []string          // its imported areas
+}
+
+// errMoved shows that another process changed a tile after the plan.
+var errMoved = errors.New("another process changed the tile")
+
+// check examines that a tile is as the plan knows it. The caller has the lock of the tile.
+func (c *Catalog) check(j *TileJob) error {
+	if err := c.sync(); err != nil {
+		return err
+	}
+	if t := c.Tiles[j.ID.String()]; t.CRC != j.crc || !slices.Equal(t.Imported, j.marks) {
+		return errMoved
+	}
+	return nil
 }
 
 // reach is the area that the cells of a sheet can touch. The grid can be a little larger than the bounds in the index.
@@ -286,10 +421,11 @@ func (c *Catalog) Jobs(force func(*Sheet) bool) []TileJob {
 		if _, err := os.Stat(t.Path(c.dir)); err != nil {
 			old, exists = TileEntry{}, false
 		}
+		planned := c.Tiles[t.String()]
 		have := old.Surveys
 		edge := outer[t.String()]
 		sort.Slice(l, func(i, j int) bool { return l[i].Key() < l[j].Key() })
-		j := TileJob{ID: t, Want: l, Changed: make([]bool, blkW*blkW), Cleared: make([]bool, blkW*blkW), Fresh: !exists, Delete: len(l) == 0 && !edge && len(imports[t.String()]) == 0}
+		j := TileJob{ID: t, Want: l, Changed: make([]bool, blkW*blkW), Cleared: make([]bool, blkW*blkW), Fresh: !exists, Delete: len(l) == 0 && !edge && len(imports[t.String()]) == 0, crc: planned.CRC, marks: planned.Imported}
 		if j.Delete {
 			jobs = append(jobs, j)
 			continue
@@ -491,6 +627,11 @@ func (c *Catalog) AddImport(key, name string, e ImportEntry) {
 // MergeTile puts a part of a tile from an export file into the store and records it. The values in areas are the keys of the
 // imported areas that need the tile. It returns the number of blocks that changed.
 func (c *Catalog) MergeTile(ctx context.Context, id ridgeline.TileID, part []byte, segments, areas []string, lock sync.Locker) (int, error) {
+	unlock, err := c.lockTile(ctx, id)
+	if err != nil {
+		return 0, err
+	}
+	defer unlock()
 	path := id.Path(c.dir)
 	changed := -1
 	base, err := os.ReadFile(path)
@@ -520,6 +661,9 @@ func (c *Catalog) MergeTile(ctx context.Context, id ridgeline.TileID, part []byt
 	}
 	lock.Lock()
 	defer lock.Unlock()
+	if err := c.sync(); err != nil {
+		return 0, err
+	}
 	k := id.String()
 	e := c.Tiles[k]
 	if base == nil {

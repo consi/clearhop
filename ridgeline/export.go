@@ -156,7 +156,7 @@ func WriteExport(ctx context.Context, path string, s *Store, m *Borders, info Ex
 						r.parts = append(r.parts, part{sets[j], blocks[j], data[j]})
 					}
 				}
-				if err != nil {
+				if err != nil && !errors.Is(err, os.ErrNotExist) { // another process can remove a tile during the export
 					r.err = fmt.Errorf("tile %v: %w", id, err)
 				}
 				out[i] <- r

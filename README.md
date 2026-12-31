@@ -85,7 +85,7 @@ Imported and fetched data goes together, and the better survey stays. The file a
 | `doctor inspect` | Show what is on the disk |
 | `doctor remove AREA` | Delete an area |
 
-The server can run at the same time. It finds the changes without a restart. `--help` describes all options.
+The server can run at the same time. It finds the changes without a restart. `import` and `export` also work during a `fetch`. `--help` describes all options.
 
 ## Use the map
 

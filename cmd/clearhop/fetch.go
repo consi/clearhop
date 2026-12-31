@@ -199,8 +199,12 @@ func (a *app) change(ctx context.Context, f fetchFlags, edit func(context.Contex
 		return errors.New("--jobs must be from 1 to 16")
 	}
 	if !f.dry {
-		unlock, err := gugik.Lock(a.data)
+		unlock, err := gugik.Share(a.data)
 		if err != nil {
+			return err
+		}
+		defer unlock()
+		if unlock, err = gugik.LockFetch(a.data); err != nil {
 			return err
 		}
 		defer unlock()
@@ -221,7 +225,7 @@ func (a *app) change(ctx context.Context, f fetchFlags, edit func(context.Contex
 		return err
 	}
 	jobs := cat.Jobs(force)
-	in := &gugik.Installer{Client: cl, Catalog: cat, Cache: a.cache(f.cache), Jobs: f.jobs, KeepRaw: f.keepRaw}
+	in := &gugik.Installer{Client: cl, Catalog: cat, Cache: a.cache(f.cache), Jobs: f.jobs, KeepRaw: f.keepRaw, Force: force}
 	need, err := in.Needs(jobs)
 	if err != nil {
 		return err
@@ -364,7 +368,7 @@ func lockCache(data, cache string) (unlock func(), err error) {
 	if err := errors.Join(e1, e2); err != nil {
 		return nil, err
 	}
-	if os.SameFile(a, b) { // the lock of the data is sufficient
+	if os.SameFile(a, b) { // LockFetch is sufficient
 		return func() {}, nil
 	}
 	if unlock, err = gugik.Lock(cache); err != nil {

@@ -30,6 +30,11 @@ const (
 	ClassBare           // sand, rock, roads and squares
 )
 
+// Trees reports whether an object in a place of this class is a tree. In a built-up area it is probably a building.
+func (c Class) Trees() bool {
+	return c != ClassUnknown && c != ClassBuilding && c != ClassUrban
+}
+
 func (c Class) String() string {
 	if int(c) < 8 {
 		return [...]string{"unknown", "open", "forest", "shrub", "building", "built-up", "water", "bare"}[c]

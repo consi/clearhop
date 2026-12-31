@@ -306,6 +306,68 @@ func FuzzDecode(f *testing.F) {
 	})
 }
 
+// A tile that arrives next to an old one gets a correct overview. The builder read the margin of the old tile before, so it
+// knew that the new tile did not exist.
+func TestNewTile(t *testing.T) {
+	dir, st := testStore(t)
+	id := ridgeline.TileID{E: 31, N: 32}
+	b, err := os.ReadFile(id.Path(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(id.Path(dir)); err != nil {
+		t.Fatal(err)
+	}
+	files := t.TempDir()
+	e := start(t, st, files)
+	ready(t, e)
+	for wait := time.Now(); ; time.Sleep(20 * time.Millisecond) { // the pack needs the margin
+		if _, err := os.Stat(packPath(files, ridgeline.TileID{E: 30, N: 32})); err == nil {
+			break
+		}
+		if time.Since(wait) > time.Minute {
+			t.Fatal("no pack")
+		}
+	}
+	if err := ridgeline.WriteTile(dir, id, b); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := e.Refresh(); !ok || err != nil {
+		t.Fatal("the new tile was not found:", err)
+	}
+	ready(t, e)
+	corner := id.Bounds()
+	x, err := e.Tile(t.Context(), Key{5, uint16(corner.MinE / Size / 32), uint16(corner.MaxN / Size / 32)})
+	if err != nil || len(x.Plane[Terrain]) == 0 {
+		t.Error("the new tile has no overview:", err)
+	}
+	r, ok := e.Relief(id)
+	if !ok || r == nil || r.Terrain[0] == ridgeline.NoRelief {
+		t.Error("the new tile has no relief")
+	}
+	// An empty overview from an older version is repaired.
+	i, err := os.Stat(id.Path(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := stamp{i.Size(), i.ModTime().UnixNano()}
+	l, err := loadOverview(files, id, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for k := range l.terrain {
+		l.terrain[k] = noData
+	}
+	const n = overviewSize * overviewSize
+	l.relief = &ridgeline.Relief{Solid: make([]uint8, n), Crown: make([]uint8, n), Trees: make([]uint8, n)}
+	if err := os.WriteFile(overviewPath(files, id), l.bytes(s), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if l, err := e.prepare(t.Context(), st, id, s); err != nil || examine(st, id, l) != nil {
+		t.Error("the empty overview stays:", err)
+	}
+}
+
 // Without a place for the files, the engine still makes all levels.
 func TestReadOnly(t *testing.T) {
 	_, st := testStore(t)

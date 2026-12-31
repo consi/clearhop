@@ -44,9 +44,10 @@ const (
 type Installer struct {
 	Client  *Client
 	Catalog *Catalog
-	Cache   string // directory for downloads
-	Jobs    int    // parallel downloads, default 8
-	KeepRaw bool   // keep downloads after the tiles are complete
+	Cache   string            // directory for downloads
+	Jobs    int               // parallel downloads, default 8
+	KeepRaw bool              // keep downloads after the tiles are complete
+	Force   func(*Sheet) bool // as in Catalog.Jobs, for tiles that need a new plan
 	Observe func(Event)
 }
 
@@ -223,6 +224,7 @@ func (in *Installer) Run(ctx context.Context, jobs []TileJob) error {
 	if err := os.MkdirAll(filepath.Join(in.Cache, "work"), 0o755); err != nil {
 		return err
 	}
+	outer := ctx
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	left := map[string]int{} // how many jobs still use a sheet or another file
@@ -354,6 +356,14 @@ func (in *Installer) Run(ctx context.Context, jobs []TileJob) error {
 			}
 		}
 		in.event(Event{Kind: TileStart, Name: j.ID.String()})
+		unlock, err := in.Catalog.lockTile(ctx, j.ID)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		if err := in.Catalog.check(&j); err != nil {
+			return err
+		}
 		size, err := in.build(ctx, j)
 		if err != nil {
 			return fmt.Errorf("tile %v: %w", j.ID, err)
@@ -382,6 +392,22 @@ func (in *Installer) Run(ctx context.Context, jobs []TileJob) error {
 			}
 		}
 	}
+	moved := map[ridgeline.TileID]bool{} // tiles that an import changed after the plan
+	remove := func(j TileJob) error {
+		unlock, err := in.Catalog.lockTile(ctx, j.ID)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		if err := in.Catalog.check(&j); err != nil {
+			return err
+		}
+		if err := os.Remove(j.ID.Path(in.Catalog.dir)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		delete(in.Catalog.Tiles, j.ID.String())
+		return in.Catalog.Save()
+	}
 	var failed failures
 	inRow := 0
 	for i, j := range jobs {
@@ -391,11 +417,10 @@ func (in *Installer) Run(ctx context.Context, jobs []TileJob) error {
 			return context.Cause(ctx)
 		}
 		if j.Delete {
-			if err := os.Remove(j.ID.Path(in.Catalog.dir)); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
-			delete(in.Catalog.Tiles, j.ID.String())
-			if err := in.Catalog.Save(); err != nil {
+			if err := remove(j); errors.Is(err, errMoved) {
+				moved[j.ID] = true
+				continue
+			} else if err != nil {
 				return err
 			}
 			in.event(Event{Kind: TileGone, Name: j.ID.String()})
@@ -404,6 +429,11 @@ func (in *Installer) Run(ctx context.Context, jobs []TileJob) error {
 		if err := tile(i, j); err != nil {
 			if ctx.Err() != nil {
 				return context.Cause(ctx)
+			}
+			if errors.Is(err, errMoved) {
+				moved[j.ID] = true
+				release(i, j, false)
+				continue
 			}
 			if !downloadFailed(err) {
 				return errors.Join(failed.err(), err)
@@ -421,6 +451,11 @@ func (in *Installer) Run(ctx context.Context, jobs []TileJob) error {
 		}
 		inRow = 0
 		release(i, j, true)
+	}
+	if len(moved) > 0 {
+		cancel(nil) // the downloads of this plan are complete
+		wg.Wait()
+		return errors.Join(failed.err(), in.Run(outer, slices.DeleteFunc(in.Catalog.Jobs(in.Force), func(j TileJob) bool { return !moved[j.ID] })))
 	}
 	return failed.err()
 }

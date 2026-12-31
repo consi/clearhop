@@ -110,3 +110,19 @@ export function outage(availability: number): string {
   if (minutes < 48 * 60) return `${Math.round(minutes / 60)} h a year`;
   return `${Math.round(minutes / 1440)} days a year`;
 }
+
+/** The largest distance that the range calculation gives, km. It is far behind the horizon. */
+const FAR = 500;
+/** freeRange returns the distance in km at which a path without obstacles has no margin any more: free is the loss at 1 km in dB, and gas is dB/km. */
+export function freeRange(budget: number, free: number, gas: number): number {
+  let near = 0, far = FAR;
+  for (let i = 0; i < 40; i++) {
+    const km = (near + far) / 2;
+    if (free + 20 * Math.log10(km) + gas * km < budget) near = km;
+    else far = km;
+  }
+  return near;
+}
+
+/** otherBands tells if a list has a frequency that is different from this one. */
+export const otherBands = (ghz: number, list: { ghz: number }[]) => list.some((s) => s.ghz !== ghz);

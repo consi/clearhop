@@ -1,5 +1,7 @@
 export const TERRAIN = 1, OBJECTS = 2, COVER = 4, QUALITY = 8, BORDERS = 128;
 export const MAX_LEVEL = 10;
+/** The coarsest level with outlines of buildings and crowns of trees. In coarser levels a cell is larger than most houses. */
+export const SHAPE_LEVEL = 2;
 
 export interface Key { level: number; x: number; y: number }
 export interface Item extends Key { planes: number }

@@ -22,7 +22,7 @@ func (a *app) climate() *cobra.Command {
 			"their redistribution. If the download is not possible, get the ZIP files with a browser and give their names.",
 		Example: "clearhop doctor climate\nclearhop doctor climate ~/Downloads/R-REC-P.2001-6-*.zip ~/Downloads/R-REC-P.453-14-*.zip ~/Downloads/R-REC-P.837-8-*.zip",
 		RunE: func(c *cobra.Command, args []string) error {
-			unlock, err := gugik.Lock(a.data)
+			unlock, err := gugik.Share(a.data)
 			if err != nil {
 				return err
 			}

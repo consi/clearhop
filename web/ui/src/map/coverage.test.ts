@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { Coverage, type SectorView } from './coverage.ts';
+import { Coverage, elevation, type SectorView } from './coverage.ts';
 import type { Patch } from './types.ts';
 
 const gl = { deleteTexture() {} } as unknown as WebGL2RenderingContext;
@@ -96,4 +96,33 @@ test('a complete map decides where the data ends', () => {
   flat(c, 1, 2, 100, (i) => (i % 101 > 60 ? 0 : 51));
   assert.ok(c.probe([sector], 'classes', 5500, 6000));
   assert.equal(c.probe([sector], 'classes', 6500, 6000), undefined);
+});
+
+test('the largest loss is no signal, also with a very large budget', () => {
+  const { c } = setup();
+  flat(c, 900, 0, 200, () => 255);
+  flat(c, 900, 1, 50, () => 255);
+  flat(c, 900, 2, 20, () => 255);
+  const strong = { ...sector, budget: 240 };
+  assert.deepEqual(c.shares([strong])!.parts, [0, 0, 0, 0]);
+  assert.ok(c.probe([strong], 'classes', 5000, 7000)!.deep);
+});
+
+test('the shares come from a detail map if it has the complete circle', () => {
+  const { c } = setup();
+  flat(c, 901, 0, 200, () => 10);
+  flat(c, 901, 1, 50, () => 10);
+  flat(c, 901, 2, 20, () => 10);
+  const all = { ...sector, antenna: { ...sector.antenna, h: new Uint8Array(360) } };
+  assert.equal(c.shares([all])!.parts[0], 1);
+  c.expect(902, 'a', 0, 10);
+  flat(c, 902, 3, 20, () => 200);
+  assert.deepEqual(c.shares([all])!.parts, [0, 0, 0, 0]);
+});
+
+test('the elevation goes from -90 to 90 degrees', () => {
+  assert.equal(elevation(128), 0);
+  assert.equal(elevation(255), 90);
+  assert.equal(elevation(1), -90);
+  assert.ok(Math.abs(elevation(148) - 2.23) < 0.01);
 });
