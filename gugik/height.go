@@ -55,11 +55,13 @@ func KronToEVRF(p ridgeline.Point) (float64, error) {
 	lat, lon := p.LatLon()
 	x, y := (lon-g.x0)/g.dx, (g.y0-lat)/g.dy
 	i, j := int(math.Floor(x)), int(math.Floor(y))
-	if i < 0 || j < 0 || i+1 >= g.w || j+1 >= g.h {
+	// Clamp to the grid edge: the geoid changes slowly, so the nearest row is good enough.
+	i, j = max(0, min(i, g.w-2)), max(0, min(j, g.h-2))
+	if x < -2 || y < -2 || x > float64(g.w)+1 || y > float64(g.h)+1 {
 		return 0, errors.New("gugik: point is outside the height correction grid")
 	}
-	x -= float64(i)
-	y -= float64(j)
+	x = max(0, min(x-float64(i), 1))
+	y = max(0, min(y-float64(j), 1))
 	k := j*g.w + i
 	c := [4]int16{g.v[k], g.v[k+1], g.v[k+g.w], g.v[k+g.w+1]}
 	for _, v := range c {

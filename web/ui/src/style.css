@@ -266,6 +266,7 @@ dialog .primary { justify-self: end; margin-top: 6px; padding: 2px 18px 0; }
   .calculator { top: auto; left: 0; right: 0; bottom: var(--bar); width: auto; max-height: 46%; border-radius: 12px 12px 0 0; }
   .dock { left: 0; right: 0; bottom: calc(46% + var(--bar)); height: 150px; border-radius: 0; }
   .calculator.folded { max-height: none; }
+  .calculator.folded ~ .dock { bottom: calc(var(--bar) + 44px); }
   .with-link .zoom { display: none; }
   .scale { width: auto; }
   .notices { top: 68px; }
